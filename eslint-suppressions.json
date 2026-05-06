@@ -1023,11 +1023,6 @@
       "count": 1
     }
   },
-  "packages/front-end/components/Metrics/MetricGroupsList.tsx": {
-    "local/no-alert-classname": {
-      "count": 1
-    }
-  },
   "packages/front-end/components/Modal.tsx": {
     "local/no-alert-classname": {
       "count": 1
@@ -1790,11 +1785,6 @@
       "count": 2
     },
     "no-restricted-imports": {
-      "count": 1
-    }
-  },
-  "packages/front-end/pages/features/index.tsx": {
-    "local/no-alert-classname": {
       "count": 1
     }
   },
