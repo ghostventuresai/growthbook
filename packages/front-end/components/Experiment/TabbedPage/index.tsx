@@ -47,6 +47,7 @@ import { useExperimentDashboards } from "@/hooks/useDashboards";
 import Callout from "@/ui/Callout";
 import Link from "@/ui/Link";
 import CompareExperimentEventsModal from "@/components/Experiment/CompareExperimentEventsModal";
+import { PreLaunchChecklistDrawer } from "@/components/Experiment/PreLaunchChecklist";
 import ExperimentHeader from "./ExperimentHeader";
 import SetupTabOverview from "./SetupTabOverview";
 import Implementation from "./Implementation";
@@ -87,6 +88,7 @@ export interface Props {
   editPhase?: ((i: number | null) => void) | null;
   editPhases?: (() => void) | null;
   editTargeting?: (() => void) | null;
+  editTraffic?: (() => void) | null;
   editMetrics?: (() => void) | null;
   editResult?: (() => void) | null;
   editHoldoutSchedule?: (() => void) | null;
@@ -108,6 +110,7 @@ export default function TabbedPage({
   envs,
   urlRedirects,
   editTargeting,
+  editTraffic,
   newPhase,
   editPhases,
   editMetrics,
@@ -383,15 +386,15 @@ export default function TabbedPage({
   const { data: sdkConnectionsData } = useSDKConnections();
   const connections = sdkConnectionsData?.connections || [];
 
-  const projectConnections = connections.filter(
-    (connection) =>
-      !connection.projects.length ||
-      connection.projects.includes(experiment.project || ""),
-  );
-  const matchingConnections = projectConnections.filter(
-    (connection) =>
-      !visualChangesets.length || connection.includeVisualExperiments,
-  );
+  // const projectConnections = connections.filter(
+  //   (connection) =>
+  //     !connection.projects.length ||
+  //     connection.projects.includes(experiment.project || ""),
+  // );
+  // const matchingConnections = projectConnections.filter(
+  //   (connection) =>
+  //     !visualChangesets.length || connection.includeVisualExperiments,
+  // );
 
   const { data, mutate: mutateWatchers } = useApi<{
     userIds: string[];
@@ -616,14 +619,6 @@ export default function TabbedPage({
             holdoutExperiments={holdoutExperiments}
             mutate={mutate}
             disableEditing={viewingOldPhase}
-            linkedFeatures={linkedFeatures}
-            visualChangesets={visualChangesets}
-            editTargeting={editTargeting}
-            matchingConnections={matchingConnections}
-            checklistItemsRemaining={checklistItemsRemaining}
-            setChecklistItemsRemaining={setChecklistItemsRemaining}
-            setChecklistHardBlockerCount={setChecklistHardBlockerCount}
-            envs={envs}
             editHoldoutSchedule={editHoldoutSchedule}
           />
           <Implementation
@@ -639,6 +634,7 @@ export default function TabbedPage({
             visualChangesets={visualChangesets}
             urlRedirects={urlRedirects}
             editTargeting={editTargeting}
+            editTraffic={editTraffic}
             linkedFeatures={linkedFeatures}
             envs={envs}
             visualChangesetEnvStates={visualChangesetEnvStates}
@@ -775,6 +771,24 @@ export default function TabbedPage({
           </div>
         </div>
       )}
+
+      {tab === "overview" &&
+        !showDashboardView &&
+        experiment.status === "draft" &&
+        experiment.type !== "holdout" && (
+          <PreLaunchChecklistDrawer
+            experiment={experiment}
+            linkedFeatures={linkedFeatures}
+            visualChangesets={visualChangesets}
+            connections={connections}
+            mutateExperiment={mutate}
+            checklistItemsRemaining={checklistItemsRemaining}
+            setChecklistItemsRemaining={setChecklistItemsRemaining}
+            setChecklistHardBlockerCount={setChecklistHardBlockerCount}
+            editTargeting={editTargeting}
+            envs={envs}
+          />
+        )}
     </>
   );
 }

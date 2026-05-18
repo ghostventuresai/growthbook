@@ -1,5 +1,4 @@
 import { ExperimentInterfaceStringDates } from "shared/types/experiment";
-import React from "react";
 import { FaExclamationTriangle } from "react-icons/fa";
 import { calculateNamespaceCoverage } from "shared/util";
 import Tooltip from "@/components/Tooltip/Tooltip";
@@ -10,11 +9,13 @@ import SavedGroupTargetingDisplay from "@/components/Features/SavedGroupTargetin
 import { HashVersionTooltip } from "@/components/Experiment/HashVersionSelector";
 import useOrgSettings from "@/hooks/useOrgSettings";
 import { GBInfo } from "@/components/Icons";
+import Text from "@/ui/Text";
 
 export interface Props {
   phaseIndex?: number | null;
   experiment: ExperimentInterfaceStringDates;
   editTargeting?: (() => void) | null;
+  editTraffic?: (() => void) | null;
 }
 
 const percentFormatter = new Intl.NumberFormat(undefined, {
@@ -26,6 +27,7 @@ export default function TrafficAndTargeting({
   phaseIndex = null,
   experiment,
   editTargeting,
+  editTraffic,
 }: Props) {
   const { namespaces } = useOrgSettings();
 
@@ -46,6 +48,11 @@ export default function TrafficAndTargeting({
   const isBandit = experiment.type === "multi-armed-bandit";
   const isHoldout = experiment.type === "holdout";
 
+  const hasConfiguredTargeting =
+    (phase.condition && phase.condition !== "{}") ||
+    (phase.savedGroups && phase.savedGroups.length > 0) ||
+    (phase.prerequisites && phase.prerequisites.length > 0);
+
   return (
     <>
       {phase ? (
@@ -54,9 +61,8 @@ export default function TrafficAndTargeting({
             <div className="d-flex flex-row align-items-center justify-content-between text-dark mb-4">
               <h4 className="m-0">Traffic Allocation</h4>
               <div className="flex-1" />
-              {editTargeting &&
-              !(isBandit && experiment.status === "running") ? (
-                <button className="btn p-0 link-purple" onClick={editTargeting}>
+              {editTraffic && !(isBandit && experiment.status === "running") ? (
+                <button className="btn p-0 link-purple" onClick={editTraffic}>
                   Edit
                 </button>
               ) : null}
@@ -67,34 +73,43 @@ export default function TrafficAndTargeting({
                 <div className="h5">Traffic</div>
                 {!isHoldout && (
                   <div>
-                    {Math.floor(phase.coverage * 100)}% included
-                    {experiment.type !== "multi-armed-bandit" && (
-                      <>
-                        , {formatTrafficSplit(phase.variationWeights, 2)} split
-                      </>
-                    )}
+                    <Text color="text-mid">
+                      {Math.floor(phase.coverage * 100)}% included
+                      {experiment.type !== "multi-armed-bandit" && (
+                        <>
+                          , {formatTrafficSplit(phase.variationWeights, 2)}{" "}
+                          split
+                        </>
+                      )}
+                    </Text>
                   </div>
                 )}
                 {isHoldout && (
                   <>
                     <div>
-                      {Math.floor(
-                        phase.coverage * phase.variationWeights[0] * 100,
-                      )}
-                      % in holdout
+                      <Text color="text-mid">
+                        {Math.floor(
+                          phase.coverage * phase.variationWeights[0] * 100,
+                        )}
+                        % in holdout
+                      </Text>
                     </div>
                     <div>
-                      {Math.floor(
-                        phase.coverage * phase.variationWeights[0] * 100,
-                      )}
-                      % not in holdout (for measurement)
+                      <Text color="text-mid">
+                        {Math.floor(
+                          phase.coverage * phase.variationWeights[0] * 100,
+                        )}
+                        % not in holdout (for measurement)
+                      </Text>
                     </div>
                     <div>
-                      {Math.floor(
-                        (1 - phase.coverage * phase.variationWeights[0] * 2) *
-                          100,
-                      )}
-                      % not in holdout (not for measurement)
+                      <Text color="text-mid">
+                        {Math.floor(
+                          (1 - phase.coverage * phase.variationWeights[0] * 2) *
+                            100,
+                        )}
+                        % not in holdout (not for measurement)
+                      </Text>
                     </div>
                   </>
                 )}
@@ -133,7 +148,9 @@ export default function TrafficAndTargeting({
                 </div>
                 {!isHoldout && experiment.disableStickyBucketing ? (
                   <div className="mt-1">
-                    Sticky bucketing: <em>disabled</em>
+                    <Text color="text-mid">
+                      Sticky bucketing: <em>disabled</em>
+                    </Text>
                   </div>
                 ) : null}
               </div>
@@ -151,14 +168,12 @@ export default function TrafficAndTargeting({
                   </div>
                   <div>
                     {hasNamespace ? (
-                      <>
-                        {namespaceName}{" "}
-                        <span className="text-muted">
-                          ({percentFormatter.format(namespaceRange)})
-                        </span>
-                      </>
+                      <Text color="text-mid">
+                        {namespaceName} (
+                        {percentFormatter.format(namespaceRange)})
+                      </Text>
                     ) : (
-                      <em>Global (all users)</em>
+                      <Text color="text-mid">Global (all users)</Text>
                     )}
                   </div>
                 </div>
@@ -177,45 +192,50 @@ export default function TrafficAndTargeting({
                 </button>
               ) : null}
             </div>
-
-            <div className="row">
-              <div className="col-4">
-                <div className="h5">Attribute Targeting</div>
-                <div>
-                  {phase.condition && phase.condition !== "{}" ? (
-                    <ConditionDisplay condition={phase.condition} />
-                  ) : (
-                    <em>None</em>
-                  )}
-                </div>
-              </div>
-
-              <div className="col-4">
-                <div className="h5">Saved Group Targeting</div>
-                <div>
-                  {phase.savedGroups?.length ? (
-                    <SavedGroupTargetingDisplay
-                      savedGroups={phase.savedGroups}
-                    />
-                  ) : (
-                    <em>None</em>
-                  )}
-                </div>
-              </div>
-
-              {!isHoldout && (
+            {hasConfiguredTargeting ? (
+              <div className="row">
                 <div className="col-4">
-                  <div className="h5">Prerequisite Targeting</div>
+                  <div className="h5">Attribute Targeting</div>
                   <div>
-                    {phase.prerequisites?.length ? (
-                      <ConditionDisplay prerequisites={phase.prerequisites} />
+                    {phase.condition && phase.condition !== "{}" ? (
+                      <ConditionDisplay condition={phase.condition} />
                     ) : (
-                      <em>None</em>
+                      <Text color="text-mid">--</Text>
                     )}
                   </div>
                 </div>
-              )}
-            </div>
+
+                <div className="col-4">
+                  <div className="h5">Saved Group Targeting</div>
+                  <div>
+                    {phase.savedGroups?.length ? (
+                      <SavedGroupTargetingDisplay
+                        savedGroups={phase.savedGroups}
+                      />
+                    ) : (
+                      <Text color="text-mid">--</Text>
+                    )}
+                  </div>
+                </div>
+
+                {!isHoldout && (
+                  <div className="col-4">
+                    <div className="h5">Prerequisite Targeting</div>
+                    <div>
+                      {phase.prerequisites?.length ? (
+                        <ConditionDisplay prerequisites={phase.prerequisites} />
+                      ) : (
+                        <Text color="text-mid">--</Text>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <Text color="text-mid">
+                No targeting (experiment will include all traffic)
+              </Text>
+            )}
           </div>
         </>
       ) : (
