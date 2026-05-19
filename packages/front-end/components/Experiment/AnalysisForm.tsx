@@ -29,12 +29,14 @@ import { GBCuped, GBSequential } from "@/components/Icons";
 import StatsEngineSelect from "@/components/Settings/forms/StatsEngineSelect";
 import Field from "@/components/Forms/Field";
 import SelectField from "@/components/Forms/SelectField";
+import MultiSelectField from "@/components/Forms/MultiSelectField";
 import UpgradeMessage from "@/components/Marketing/UpgradeMessage";
 import UpgradeModal from "@/components/Settings/UpgradeModal";
 import BanditSettings from "@/components/GeneralSettings/BanditSettings";
 import HelperText from "@/ui/HelperText";
 import Callout from "@/ui/Callout";
 import Link from "@/ui/Link";
+import UITooltip from "@/ui/Tooltip";
 import Tooltip from "@/components/Tooltip/Tooltip";
 import DatePicker from "@/components/DatePicker";
 import { getIsExperimentIncludedInIncrementalRefresh } from "@/services/experiments";
@@ -81,6 +83,7 @@ const AnalysisForm: FC<{
     getExperimentMetricById,
     getSegmentById,
     datasources,
+    dimensions,
   } = useDefinitions();
 
   const { organization, hasCommercialFeature } = useUser();
@@ -165,6 +168,7 @@ const AnalysisForm: FC<{
       guardrailMetrics: experiment.guardrailMetrics || [],
       secondaryMetrics: experiment.secondaryMetrics || [],
       customMetricSlices: experiment.customMetricSlices || [],
+      precomputedUnitDimensionIds: experiment.precomputedUnitDimensionIds || [],
       metricOverrides: getDefaultMetricOverridesFormValue(
         experiment.metricOverrides || [],
         getExperimentMetricById,
@@ -282,15 +286,55 @@ const AnalysisForm: FC<{
     form.watch("goalMetrics").length > 0 ||
     form.watch("guardrailMetrics").length > 0 ||
     form.watch("secondaryMetrics").length > 0;
+  const eligiblePrecomputedUnitDimensions = dimensions.filter(
+    (d) =>
+      d.datasource === form.watch("datasource") &&
+      (!exposureQuery || d.userIdType === exposureQuery.userIdType),
+  );
+  const precomputedUnitDimensionOptions = eligiblePrecomputedUnitDimensions.map(
+    (d) => ({
+      label: d.name,
+      value: d.id,
+    }),
+  );
+  const pipelineSettings = datasource?.settings.pipelineSettings;
+  const datasourceHasWritableEphemeralPipeline =
+    !!datasource?.properties?.supportsWritingTables &&
+    !!pipelineSettings?.allowWriting &&
+    pipelineSettings?.mode === "ephemeral" &&
+    !!pipelineSettings?.writeDataset &&
+    hasCommercialFeature("pipeline-mode");
+  const hasEligiblePrecomputedUnitDimensions =
+    precomputedUnitDimensionOptions.length > 0 &&
+    datasourceHasWritableEphemeralPipeline;
+  const precomputedUnitDimensionDisabledReason =
+    !datasourceHasWritableEphemeralPipeline
+      ? "Always-computed unit dimensions require a datasource with ephemeral Pipeline Mode enabled."
+      : "No eligible unit dimensions are available for the selected datasource and assignment table identifier type.";
+  const hasAdvancedSettings = !isBandit && !isHoldout;
 
-  // Check if any advanced settings should be shown
-  const hasAdvancedSettings =
-    !isBandit &&
-    !isHoldout &&
-    (datasourceProperties?.experimentSegments ||
-      datasourceProperties?.separateExperimentResultQueries ||
-      datasourceProperties?.queryLanguage === "sql" ||
-      hasMetrics);
+  const removeInvalidPrecomputedUnitDimensionIds = ({
+    datasourceId,
+    userIdType,
+  }: {
+    datasourceId: string;
+    userIdType?: string;
+  }) => {
+    const selectedUnitDimensionIds =
+      form.watch("precomputedUnitDimensionIds") || [];
+    if (selectedUnitDimensionIds.length === 0) return;
+
+    form.setValue(
+      "precomputedUnitDimensionIds",
+      selectedUnitDimensionIds.filter((id) => {
+        const dimension = dimensions.find((d) => d.id === id);
+        return (
+          dimension?.datasource === datasourceId &&
+          (!userIdType || dimension.userIdType === userIdType)
+        );
+      }),
+    );
+  };
 
   return (
     <ModalStandard
@@ -343,6 +387,7 @@ const AnalysisForm: FC<{
         }
         if (body.type === "multi-armed-bandit") {
           body.statsEngine = "bayesian";
+          body.precomputedUnitDimensionIds = [];
           if (!body.datasource) {
             throw new Error("You must select a datasource");
           }
@@ -451,6 +496,10 @@ const AnalysisForm: FC<{
 
             const guardrails = form.watch("guardrailMetrics");
             form.setValue("guardrailMetrics", guardrails.filter(isValidMetric));
+
+            removeInvalidPrecomputedUnitDimensionIds({
+              datasourceId: newDatasource,
+            });
           }}
           options={datasources
             .filter(
@@ -479,7 +528,19 @@ const AnalysisForm: FC<{
               </>
             }
             value={form.watch("exposureQueryId") ?? ""}
-            onChange={(v) => form.setValue("exposureQueryId", v)}
+            onChange={(v) => {
+              form.setValue("exposureQueryId", v);
+
+              const newUserIdType = exposureQueries?.find(
+                (e) => e.id === v,
+              )?.userIdType;
+              if (!newUserIdType) return;
+
+              removeInvalidPrecomputedUnitDimensionIds({
+                datasourceId: form.watch("datasource"),
+                userIdType: newUserIdType,
+              });
+            }}
             required
             disabled={isBandit && experiment.status !== "draft"}
             initialOption="Choose..."
@@ -903,11 +964,34 @@ const AnalysisForm: FC<{
                   lazyRender={true}
                 >
                   <div className="rounded px-3 pt-3 pb-1 bg-highlight">
+                    <div className="form-group mb-2">
+                      <UITooltip
+                        enabled={!hasEligiblePrecomputedUnitDimensions}
+                        content={precomputedUnitDimensionDisabledReason}
+                      >
+                        <div>
+                          <MultiSelectField
+                            label="Always-computed unit dimensions"
+                            labelClassName="font-weight-bold"
+                            helpText="These dimensions will be computed automatically on every refresh, similar to precomputed dimensions. Changes apply on the next refresh."
+                            value={
+                              form.watch("precomputedUnitDimensionIds") || []
+                            }
+                            options={precomputedUnitDimensionOptions}
+                            disabled={!hasEligiblePrecomputedUnitDimensions}
+                            onChange={(v) =>
+                              form.setValue("precomputedUnitDimensionIds", v)
+                            }
+                          />
+                        </div>
+                      </UITooltip>
+                    </div>
                     {datasourceProperties?.experimentSegments &&
                       filteredSegments.length > 0 && (
                         <div className="form-group mb-2">
                           <SelectField
                             label="Segment"
+                            labelClassName="font-weight-bold"
                             value={form.watch("segment")}
                             onChange={(value) =>
                               form.setValue("segment", value || "")
@@ -933,6 +1017,7 @@ const AnalysisForm: FC<{
                         >
                           <SelectField
                             label="Metric Conversion Windows"
+                            labelClassName="font-weight-bold"
                             value={form.watch("skipPartialData")}
                             onChange={(value) =>
                               form.setValue("skipPartialData", value)
@@ -987,6 +1072,7 @@ const AnalysisForm: FC<{
                           <div className="col">
                             <Field
                               label="Custom SQL Filter"
+                              labelClassName="font-weight-bold"
                               {...form.register("queryFilter")}
                               textarea
                               placeholder="e.g. user_id NOT IN ('123', '456')"

@@ -24,7 +24,10 @@ import { migrateSnapshot } from "back-end/src/util/migrations";
 import { notifyExperimentChange } from "back-end/src/services/experimentNotifications";
 import { updateExperimentAnalysisSummary } from "back-end/src/services/experiments";
 import { updateExperimentTimeSeries } from "back-end/src/services/experimentTimeSeries";
-import { runEagerPrecomputedDimensionAnalyses } from "back-end/src/services/experimentDimensionAnalyses";
+import {
+  runEagerUnitDimensionAnalyses,
+  runEagerExperimentDimensionAnalyses,
+} from "back-end/src/services/experimentDimensionAnalyses";
 import { ReqContext } from "back-end/types/request";
 import { ApiReqContext } from "back-end/types/api";
 import { queriesSchema } from "./QueryModel";
@@ -83,6 +86,8 @@ const experimentSnapshotSchema = new mongoose.Schema({
   multipleExposures: Number,
   hasCorrectedStats: Boolean,
   status: String,
+  derivedFromSnapshot: String,
+  derivedFromSnapshotDate: Date,
   settings: {},
   analyses: {},
   hasChunkedAnalyses: Boolean,
@@ -229,6 +234,22 @@ experimentSnapshotSchema.index({
   experiment: 1,
   dateCreated: -1,
 });
+
+// At most one derived eager-unit-dimension snapshot per
+// (experiment, phase, dimension). Enforces the dedupe so two concurrent
+// parent refreshes cannot both insert a derived doc for the same dim.
+experimentSnapshotSchema.index(
+  {
+    organization: 1,
+    experiment: 1,
+    phase: 1,
+    dimension: 1,
+  },
+  {
+    unique: true,
+    partialFilterExpression: { triggeredBy: "eager-unit-dimension" },
+  },
+);
 
 export type ExperimentSnapshotDocument = mongoose.Document &
   LegacyExperimentSnapshotInterface;
@@ -400,11 +421,17 @@ export async function updateSnapshot({
   context,
   id,
   updates,
+  requireDerivedFromSnapshot,
 }: {
   context: Context;
   id: string;
   updates: Partial<ExperimentSnapshotInterface>;
-}) {
+  // Compare-and-swap guard for derived eager-unit-dimension snapshots: only
+  // apply the update (and fire the time-series hook) if the doc is still
+  // derived from this exact parent snapshot. If a newer parent refresh has
+  // since superseded it, abort silently — no results write, no time-series.
+  requireDerivedFromSnapshot?: string;
+}): Promise<ExperimentSnapshotInterface | null> {
   const organization = context.org.id;
 
   const existingSnapshotModel = await ExperimentSnapshotModel.findOne({
@@ -416,6 +443,13 @@ export async function updateSnapshot({
   }
 
   const existingInterface = toInterface(existingSnapshotModel);
+
+  if (
+    requireDerivedFromSnapshot !== undefined &&
+    existingInterface.derivedFromSnapshot !== requireDerivedFromSnapshot
+  ) {
+    return null;
+  }
   const updatesForDb: Partial<ExperimentSnapshotInterface> = { ...updates };
   let deleteExistingChunksAfterUpdate = false;
   let chunkResult: Awaited<ReturnType<typeof chunkAndStripAnalyses>> = null;
@@ -503,20 +537,30 @@ export async function updateSnapshot({
     experimentSnapshot.type === "standard" &&
     experimentSnapshot.status === "success";
 
-  const shouldRunEagerPrecomputedDimensionAnalyses =
+  const shouldRunEagerDimensionAnalyses =
     shouldUpdateExperimentAnalysisSummary && hasAnalysisUpdates;
 
-  if (shouldUpdateExperimentAnalysisSummary) {
-    const currentExperimentModel = await getExperimentById(
-      context,
-      experimentSnapshot.experiment,
-    );
+  // Eager Unit Dimension snapshots are exploratory, so they don't
+  // update the analysis summary.
+  // So we explicitly handle the timeseries updates for them here
+  const shouldWriteEagerUnitDimensionTimeSeries =
+    experimentSnapshot.triggeredBy === "eager-unit-dimension" &&
+    !!experimentSnapshot.dimension &&
+    experimentSnapshot.status === "success" &&
+    hasAnalysisUpdates;
 
-    const isLatestPhase = currentExperimentModel
-      ? experimentSnapshot.phase === currentExperimentModel.phases.length - 1
-      : false;
+  const currentExperimentModel =
+    shouldUpdateExperimentAnalysisSummary ||
+    shouldWriteEagerUnitDimensionTimeSeries
+      ? await getExperimentById(context, experimentSnapshot.experiment)
+      : null;
 
-    if (currentExperimentModel && isLatestPhase) {
+  const isLatestPhase = currentExperimentModel
+    ? experimentSnapshot.phase === currentExperimentModel.phases.length - 1
+    : false;
+
+  if (currentExperimentModel && isLatestPhase) {
+    if (shouldUpdateExperimentAnalysisSummary) {
       const updatedExperimentModel = await updateExperimentAnalysisSummary({
         context,
         experiment: currentExperimentModel,
@@ -549,8 +593,8 @@ export async function updateSnapshot({
         );
       }
 
-      if (shouldRunEagerPrecomputedDimensionAnalyses) {
-        runEagerPrecomputedDimensionAnalyses({
+      if (shouldRunEagerDimensionAnalyses) {
+        runEagerExperimentDimensionAnalyses({
           context,
           experiment: updatedExperimentModel,
           experimentSnapshot,
@@ -564,6 +608,43 @@ export async function updateSnapshot({
             "Unexpected unhandled rejection from runEagerPrecomputedDimensionAnalyses",
           );
         });
+
+        runEagerUnitDimensionAnalyses({
+          context,
+          experiment: updatedExperimentModel,
+          experimentSnapshot,
+        }).catch((error) => {
+          logger.error(
+            {
+              err: error,
+              experimentId: currentExperimentModel.id,
+              snapshotId: experimentSnapshot.id,
+            },
+            "Unexpected unhandled rejection from runEagerUnitDimensionAnalyses",
+          );
+        });
+      }
+    }
+
+    if (shouldWriteEagerUnitDimensionTimeSeries) {
+      try {
+        await updateExperimentTimeSeries({
+          context,
+          experiment: currentExperimentModel,
+          previousAnalysisSummary: currentExperimentModel.analysisSummary,
+          experimentSnapshot,
+          notificationsTriggered: [],
+        });
+      } catch (error) {
+        logger.error(
+          {
+            err: error,
+            experimentId: currentExperimentModel.id,
+            snapshotId: experimentSnapshot.id,
+            dimensionId: experimentSnapshot.dimension,
+          },
+          "Unable to update eager unit-dim time series",
+        );
       }
     }
   }
@@ -604,6 +685,8 @@ export async function updateSnapshot({
       await updateDashboardWithSnapshot(dashboard);
     }
   }
+
+  return experimentSnapshot;
 }
 
 export type AddOrUpdateSnapshotAnalysisParams = {
@@ -848,6 +931,67 @@ export async function findSnapshotsByIds(
   });
   const snapshots = docs.map(toInterface);
   return populateSnapshotAnalyses(context, snapshots);
+}
+
+/**
+ * Atomically claims (creates or re-claims) the single derived
+ * eager-unit-dimension snapshot for (experiment, phase, dimension).
+ *
+ * The partial unique index guarantees at most one such doc. The monotonic
+ * guard (`derivedFromSnapshotDate`) ensures only the newest parent refresh
+ * wins the claim: an older overlapping refresh fails the filter, the upsert
+ * then collides with the unique index, and we return `null` so the caller
+ * aborts (no torn write, no double time-series).
+ *
+ * Returns the claimed snapshot, or `null` if a newer parent already owns it.
+ */
+export async function claimEagerUnitDimensionSnapshot(
+  context: Context,
+  {
+    data,
+    parentSnapshotId,
+    parentSnapshotDate,
+  }: {
+    data: ExperimentSnapshotInterface;
+    parentSnapshotId: string;
+    parentSnapshotDate: Date;
+  },
+): Promise<ExperimentSnapshotInterface | null> {
+  const organization = context.org.id;
+  const filter = {
+    organization,
+    experiment: data.experiment,
+    phase: data.phase,
+    dimension: data.dimension,
+    triggeredBy: "eager-unit-dimension",
+    $or: [
+      { derivedFromSnapshotDate: { $exists: false } },
+      { derivedFromSnapshotDate: { $lte: parentSnapshotDate } },
+    ],
+  };
+
+  const { id: _id, dateCreated: _dateCreated, ...claimFields } = data;
+
+  try {
+    const doc = await ExperimentSnapshotModel.findOneAndUpdate(
+      filter,
+      {
+        $set: {
+          ...claimFields,
+          derivedFromSnapshot: parentSnapshotId,
+          derivedFromSnapshotDate: parentSnapshotDate,
+        },
+        $setOnInsert: { id: data.id, dateCreated: new Date() },
+      },
+      { upsert: true, new: true },
+    );
+    return doc ? toInterface(doc) : null;
+  } catch (e) {
+    // Duplicate key: a concurrent newer parent already holds the claim and
+    // the monotonic filter excluded our (older) match. Treat as superseded.
+    if (e?.code === 11000) return null;
+    throw e;
+  }
 }
 
 export async function findRunningSnapshotsByQueryId(ids: string[]) {

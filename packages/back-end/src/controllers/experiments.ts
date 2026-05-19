@@ -109,6 +109,7 @@ import {
 } from "back-end/src/models/PastExperimentsModel";
 import { IdeaModel } from "back-end/src/models/IdeasModel";
 import { getDataSourceById } from "back-end/src/models/DataSourceModel";
+import { assertExperimentPrecomputedUnitDimensionIdsAreValid } from "back-end/src/services/dimensions";
 import { generateExperimentNotebook } from "back-end/src/services/notebook";
 import { IMPORT_LIMIT_DAYS } from "back-end/src/util/secrets";
 import {
@@ -903,7 +904,7 @@ async function _getSnapshot({
     phase = String(experimentObj.phases.length - 1);
   }
 
-  return await getLatestSnapshot({
+  const snapshot = await getLatestSnapshot({
     context,
     experiment: experimentObj.id,
     phase: parseInt(phase),
@@ -911,6 +912,24 @@ async function _getSnapshot({
     withResults,
     type,
   });
+
+  // Read-time staleness filter: never serve a derived eager-unit-dimension
+  // snapshot for a dimension the experiment no longer has configured (e.g. a
+  // removed dim, or one re-added on a newer phase). The stale doc is kept
+  // (cheap, self-healing, audit-preserving) — just not served. The phase is
+  // already part of the lookup key, so older-phase docs can't match here.
+  if (
+    snapshot &&
+    snapshot.triggeredBy === "eager-unit-dimension" &&
+    snapshot.dimension &&
+    !(experimentObj.precomputedUnitDimensionIds ?? []).includes(
+      snapshot.dimension,
+    )
+  ) {
+    return null;
+  }
+
+  return snapshot;
 }
 
 export async function getSnapshotWithDimension(
@@ -1206,6 +1225,7 @@ export async function postExperiments(
     decisionFrameworkSettings: data.decisionFrameworkSettings || {},
     holdoutId: holdoutId || undefined,
     customMetricSlices: data.customMetricSlices,
+    precomputedUnitDimensionIds: data.precomputedUnitDimensionIds,
   };
 
   // When duplicating an experiment, always remove seed from phases so
@@ -1236,6 +1256,17 @@ export async function postExperiments(
 
   try {
     validateVariationIds(obj.variations);
+
+    if (data.precomputedUnitDimensionIds !== undefined) {
+      await assertExperimentPrecomputedUnitDimensionIdsAreValid({
+        context,
+        datasource,
+        exposureQueryId:
+          data.exposureQueryId ||
+          datasource?.settings.queries?.exposure?.[0]?.id,
+        dimensionIds: data.precomputedUnitDimensionIds,
+      });
+    }
 
     // Make sure tracking key is unique
     if (
@@ -1677,6 +1708,7 @@ export async function postExperiment(
     "holdoutId",
     "defaultDashboardId",
     "customMetricSlices",
+    "precomputedUnitDimensionIds",
   ];
   let changes: Changeset = {};
 
@@ -1695,7 +1727,8 @@ export async function postExperiment(
       key === "lookbackOverride" ||
       key === "variations" ||
       key === "customFields" ||
-      key === "customMetricSlices"
+      key === "customMetricSlices" ||
+      key === "precomputedUnitDimensionIds"
     ) {
       hasChanges =
         JSON.stringify(data[key]) !== JSON.stringify(experiment[key]);
@@ -1713,6 +1746,32 @@ export async function postExperiment(
       type: "date",
       value: getValidDate(changes.lookbackOverride.value),
     };
+  }
+
+  const shouldValidatePrecomputedUnitDimensionIds =
+    changes.precomputedUnitDimensionIds !== undefined ||
+    changes.datasource !== undefined ||
+    changes.exposureQueryId !== undefined;
+  if (shouldValidatePrecomputedUnitDimensionIds) {
+    const effectivePrecomputedUnitDimensionIds =
+      changes.precomputedUnitDimensionIds ??
+      experiment.precomputedUnitDimensionIds ??
+      [];
+    const effectiveDatasourceId =
+      changes.datasource ?? experiment.datasource ?? "";
+    const effectiveExposureQueryId =
+      changes.exposureQueryId ?? experiment.exposureQueryId;
+    if (effectivePrecomputedUnitDimensionIds.length > 0) {
+      const effectiveDatasource = effectiveDatasourceId
+        ? await getDataSourceById(context, effectiveDatasourceId)
+        : null;
+      await assertExperimentPrecomputedUnitDimensionIdsAreValid({
+        context,
+        datasource: effectiveDatasource,
+        exposureQueryId: effectiveExposureQueryId,
+        dimensionIds: effectivePrecomputedUnitDimensionIds,
+      });
+    }
   }
 
   // Validate attributionModel + lookbackOverride consistency
