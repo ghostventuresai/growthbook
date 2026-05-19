@@ -346,6 +346,12 @@ export interface MaxTimestampMetricSourceQueryParams {
 
 export interface CreateMetricSourceTableQueryParams {
   settings: ExperimentSnapshotSettings;
+  // The fact table this cache is rooted in. Schema generation uses this to
+  // decide, for each metric, which of its sides (numerator, denominator) the
+  // cache materializes — a cross-FT ratio metric's numerator-only cache lives
+  // in its numerator FT, its denominator-only cache lives in its denominator
+  // FT, and same-FT metrics carry both sides in their one cache.
+  factTableId: string;
   metrics: FactMetricInterface[];
   factTableMap: FactTableMap;
   metricSourceTableFullName: string;
@@ -355,6 +361,10 @@ export interface InsertMetricSourceDataQueryParams {
   settings: ExperimentSnapshotSettings;
   activationMetric: ExperimentMetricInterface | null;
   factTableMap: FactTableMap;
+  // The fact table whose rows feed this cache. For cross-FT ratio metrics
+  // this disambiguates whether to pull numerator-side or denominator-side
+  // columns; for everything else it's just the metric's source FT.
+  factTableId: string;
   metricSourceTableFullName: string;
   unitsSourceTableFullName: string;
   metrics: FactMetricInterface[];
@@ -367,6 +377,12 @@ export interface DropMetricSourceCovariateTableQueryParams {
 
 export interface CreateMetricSourceCovariateTableQueryParams {
   settings: ExperimentSnapshotSettings;
+  // The fact table this covariate cache is rooted in. Like the metric source
+  // schema, only the side(s) this FT actually hosts get materialized — a
+  // cross-FT ratio metric's numerator-only covariate cache lives in its
+  // numerator FT, its denominator-only covariate cache lives in its
+  // denominator FT.
+  factTableId: string;
   metrics: FactMetricInterface[];
   metricSourceCovariateTableFullName: string;
 }
@@ -375,6 +391,9 @@ export interface InsertMetricSourceCovariateDataQueryParams {
   settings: ExperimentSnapshotSettings;
   activationMetric: ExperimentMetricInterface | null;
   factTableMap: FactTableMap;
+  // The fact table whose rows feed this covariate cache. Disambiguates which
+  // side of a cross-FT ratio metric this insert is materializing.
+  factTableId: string;
   metricSourceCovariateTableFullName: string;
   unitsSourceTableFullName: string;
   metrics: FactMetricInterface[];
@@ -387,8 +406,21 @@ export interface IncrementalRefreshStatisticsQueryParams {
   dimensionsForPrecomputation: ExperimentDimensionWithSpecifiedSlices[];
   dimensionsForAnalysis: Dimension[];
   factTableMap: FactTableMap;
-  metricSourceTableFullName: string;
-  metricSourceCovariateTableFullName: string | null;
+  // Cache tables that hold the metric columns this query needs, keyed by
+  // fact-table id. Single-fact-table queries pass exactly one entry;
+  // cross-fact-table ratio queries pass two. The SQL layer derives source
+  // ordering and `m{i}` aliases on the fly from the metrics' fact-table
+  // first-appearance order — callers don't have to (and shouldn't try to)
+  // impose a specific ordering. The map must contain a `tableFullName` for
+  // every fact table referenced by `metrics` (numerator and denominator).
+  metricSourceTables: Record<string, string>;
+  // Covariate (CUPED) cache tables, keyed by fact-table id. Same fan-out as
+  // `metricSourceTables` — for cross-FT ratio CUPED, the numerator FT's
+  // entry holds `_value` (numerator covariate) and the denominator FT's
+  // entry holds `_denominator_value` (denominator covariate). Every FT that
+  // hosts at least one side of a regression-adjusted metric must have an
+  // entry; omit FTs with no RA metrics on either side.
+  metricSourceCovariateTables?: Record<string, string>;
   unitsSourceTableFullName: string;
   metrics: FactMetricInterface[];
   lastMaxTimestamp: Date | null;
