@@ -82,6 +82,7 @@ import {
   ApiExperimentMetric,
   ApiExperimentResults,
   ApiMetric,
+  assertContextualBanditExperimentFieldsValid,
 } from "shared/validators";
 import { Dimension } from "shared/types/integrations";
 import {
@@ -689,6 +690,10 @@ export function getSnapshotSettings({
                   windowUnit: experiment.banditConversionWindowUnit,
                 }
               : undefined,
+          banditIsContextual: experiment.banditIsContextual ?? false,
+          targetingAttributeColumns: [
+            ...(exposureQuery?.targetingAttributeColumns ?? []),
+          ],
         }
       : undefined;
 
@@ -2442,6 +2447,7 @@ export async function toExperimentApiInterface(
             experiment.banditConversionWindowValue ?? undefined,
           banditConversionWindowUnit:
             experiment.banditConversionWindowUnit ?? undefined,
+          banditIsContextual: experiment.banditIsContextual ?? false,
         }
       : null),
     linkedFeatures: experiment.linkedFeatures || [],
@@ -3655,6 +3661,13 @@ export function postExperimentApiPayloadToInterface(
       obj.banditConversionWindowValue = payload.banditConversionWindowValue;
       obj.banditConversionWindowUnit = payload.banditConversionWindowUnit;
     }
+    obj.banditIsContextual = payload.banditIsContextual ?? false;
+    assertContextualBanditExperimentFieldsValid({
+      experimentType: obj.type,
+      banditIsContextual: obj.banditIsContextual,
+      exposureQueryId: obj.exposureQueryId,
+      exposureQueries: datasource?.settings?.queries?.exposure,
+    });
   }
 
   return obj;
@@ -3863,6 +3876,7 @@ export function updateExperimentApiPayloadToInterface(
     decisionFrameworkSettings,
     postStratificationEnabled,
     defaultDashboardId,
+    banditIsContextual,
   } = payload;
 
   let changes: ExperimentInterface = {
@@ -3939,6 +3953,7 @@ export function updateExperimentApiPayloadToInterface(
     ...(payload.banditConversionWindowUnit !== undefined
       ? { banditConversionWindowUnit: payload.banditConversionWindowUnit }
       : {}),
+    ...(banditIsContextual !== undefined ? { banditIsContextual } : {}),
     ...(metricOverrides !== undefined ? { metricOverrides } : {}),
     ...(decisionFrameworkSettings !== undefined
       ? { decisionFrameworkSettings }
@@ -4621,6 +4636,35 @@ export async function computeResultsStatus({
   };
 }
 
+export async function validateContextualBanditExperimentForSave(
+  context: ReqContext,
+  params: {
+    type?: string;
+    banditIsContextual?: boolean;
+    datasourceId?: string;
+    exposureQueryId?: string;
+    datasource?: DataSourceInterface | null;
+  },
+): Promise<void> {
+  if (!params.banditIsContextual) {
+    return;
+  }
+  const datasource =
+    params.datasource ??
+    (params.datasourceId
+      ? await getDataSourceById(context, params.datasourceId)
+      : null);
+  if (params.datasourceId && !datasource) {
+    throw new Error("Invalid datasource: " + params.datasourceId);
+  }
+  assertContextualBanditExperimentFieldsValid({
+    experimentType: params.type,
+    banditIsContextual: true,
+    exposureQueryId: params.exposureQueryId,
+    exposureQueries: datasource?.settings?.queries?.exposure,
+  });
+}
+
 export async function validateExperimentData(
   context: ReqContext,
   data: Partial<ExperimentInterfaceStringDates>,
@@ -4676,6 +4720,14 @@ export async function validateExperimentData(
       }
     }
   }
+
+  await validateContextualBanditExperimentForSave(context, {
+    type: data.type,
+    banditIsContextual: data.banditIsContextual,
+    datasourceId: data.datasource,
+    exposureQueryId: data.exposureQueryId,
+    datasource,
+  });
 
   return { metricIds, datasource, invalidMetricIds };
 }
