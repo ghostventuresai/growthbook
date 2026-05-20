@@ -270,6 +270,14 @@ export interface LinkedFeatureInfo {
   inconsistentValues: boolean;
   rulesAbove: boolean;
   environmentStates: Record<string, LinkedFeatureEnvState>;
+  /**
+   * True when the live revision has at least one experiment-ref rule for this
+   * experiment. Used by the edit-values modal to gate "Apply now": when this
+   * is false but a draft has the rule, publishing to live would fail because
+   * live has nothing to update, so the modal locks the user into saving to
+   * the existing pending draft.
+   */
+  liveHasMatchingRule?: boolean;
   /** True when the matching draft revision requires approval (regardless of whether it's been approved yet). */
   pendingApproval?: boolean;
   /** Version of the matching draft revision (present when state === "draft"). */
@@ -286,6 +294,13 @@ export interface LinkedFeatureInfo {
    * switches and metadata are excluded (auto-toggled / typically no SDK impact).
    */
   hasUnrelatedDraftChanges?: boolean;
+  /**
+   * True when the feature has a published experiment-ref rule for this
+   * experiment AND a draft revision is modifying that rule. UI uses this to
+   * show "a draft is changing live values" copy instead of the "will
+   * auto-publish when experiment starts" copy.
+   */
+  draftModifiesLiveRule?: boolean;
 }
 
 export type LinkedChangeEnvState = "active" | "no-sdk-connection";
