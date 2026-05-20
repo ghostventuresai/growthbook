@@ -8,6 +8,8 @@ import { auditDetailsUpdate } from "back-end/src/services/audit";
 import { addTags, addTagsDiff } from "back-end/src/models/TagModel";
 import { getAllFeatures } from "back-end/src/models/FeatureModel";
 import { getAllExperiments } from "back-end/src/models/ExperimentModel";
+import { syncEventForwarderSchemasAfterAttributeSchemaChange } from "back-end/src/services/eventForwarderProvisioning";
+import { hasAnyEventForwarderConfig } from "back-end/src/services/eventForwarderConfig";
 
 export const postAttribute = async (
   req: AuthRequest<SDKAttribute>,
@@ -36,12 +38,24 @@ export const postAttribute = async (
     ...(tags.length > 0 && { tags }),
   };
 
+  const updatedAttributeSchema = [...attributeSchema, newAttribute];
+
   await updateOrganization(org.id, {
     settings: {
       ...org.settings,
-      attributeSchema: [...attributeSchema, newAttribute],
+      attributeSchema: updatedAttributeSchema,
     },
   });
+
+  // Update the Confluent Schema Registry for orgs with event forwarder configs.
+  // Uses the updated schema so the new attribute is included in the registration.
+  // Errors are recorded on the EventForwarderConfig record and do not fail this request.
+  if (await hasAnyEventForwarderConfig(context)) {
+    await syncEventForwarderSchemasAfterAttributeSchemaChange(
+      context,
+      updatedAttributeSchema,
+    );
+  }
 
   await req.audit({
     event: "attribute.create",
@@ -51,11 +65,7 @@ export const postAttribute = async (
     },
     details: auditDetailsUpdate(
       { settings: { attributeSchema } },
-      {
-        settings: {
-          attributeSchema: [...attributeSchema, newAttribute],
-        },
-      },
+      { settings: { attributeSchema: updatedAttributeSchema } },
     ),
   });
   return res.status(200).json({
@@ -84,6 +94,19 @@ export const putAttribute = async (
   }
 
   const existing = attributeSchema[index];
+
+  const hasEventForwarder = await hasAnyEventForwarderConfig(context);
+  if (
+    hasEventForwarder &&
+    (attributeFields.property !== existing.property ||
+      (attributeFields.datatype !== undefined &&
+        attributeFields.datatype !== existing.datatype))
+  ) {
+    context.throwBadRequestError(
+      "Attribute name and data type can't be changed while an Event Forwarder is configured.",
+    );
+  }
+
   // Only pass `projects` when the client actually sent it — passing
   // `{ projects: undefined }` would be interpreted as a request to scope the
   // attribute globally and incorrectly deny project-scoped users.

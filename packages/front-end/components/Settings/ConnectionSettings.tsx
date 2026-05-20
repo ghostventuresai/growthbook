@@ -30,7 +30,7 @@ export default function ConnectionSettings({
 }: Props) {
   // Set the new params (specific per-datasource) and optionally settings (shared between datasources)
   const setParams = (
-    params: { [key: string]: string },
+    params: { [key: string]: string | boolean },
     settings: { [key: string]: string } = {},
   ) => {
     const newVal = {
