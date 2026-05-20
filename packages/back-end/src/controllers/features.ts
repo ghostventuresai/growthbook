@@ -2,6 +2,7 @@ import { Request, Response } from "express";
 import { evaluateFeatures } from "@growthbook/proxy-eval";
 import { cloneDeep, isEqual, omit } from "lodash";
 import { v4 as uuidv4 } from "uuid";
+import { z } from "zod";
 import {
   SDKConnectionInterface,
   SDKLanguage,
@@ -41,6 +42,7 @@ import {
   RevisionRampAction,
   RevisionRampCreateAction,
   RevisionRampDetachAction,
+  clipboardFeatureRule,
 } from "shared/validators";
 import { FeatureUsageLookback } from "shared/types/integrations";
 import {
@@ -3500,6 +3502,127 @@ export async function postFeatureCreateDraft(
         version: newDraft.version,
         baseVersion: newDraft.baseVersion,
         comment: newDraft.comment,
+      }),
+    })
+    .catch((e) =>
+      logger.error(e, "Failed to write audit log for revision.create"),
+    );
+
+  await dispatchFeatureRevisionEvent(
+    context,
+    feature,
+    newDraft,
+    "revision.created",
+    {},
+  );
+
+  return res.status(200).json({
+    status: 200,
+    draftVersion: newDraft.version,
+  });
+}
+
+const featureImportDraftBodySchema = z
+  .object({
+    rules: z.array(clipboardFeatureRule),
+    environmentsEnabled: z.record(z.string(), z.boolean()),
+    title: z.string().optional(),
+    comment: z.string().optional(),
+  })
+  .strict();
+
+export async function postFeatureImportDraft(
+  req: AuthRequest<unknown, { id: string }>,
+  res: Response<
+    { status: 200; draftVersion: number },
+    EventUserForResponseLocals
+  >,
+) {
+  const { id } = req.params;
+  const context = getContextFromReq(req);
+  const { org } = context;
+  const result = featureImportDraftBodySchema.safeParse(req.body);
+
+  if (!result.success) {
+    throw new Error("Invalid feature import draft payload");
+  }
+
+  const { rules, environmentsEnabled, title, comment } = result.data;
+  const feature = await getFeature(context, id);
+
+  if (!feature) {
+    throw new Error("Could not find feature");
+  }
+
+  const allEnvironments = getEnvironments(org);
+  const environments = filterEnvironmentsByFeature(allEnvironments, feature);
+  const environmentIds = environments.map((e) => e.id);
+  const orgEnvironmentIds = new Set(allEnvironments.map((e) => e.id));
+
+  // Drop env keys that aren't applicable to this feature's project — the
+  // client sends every org env, but project env-scoping may shrink the valid
+  // set. Anything outside the org entirely is a real error from a stale or
+  // hostile client.
+  Object.keys(environmentsEnabled).forEach((env) => {
+    if (!orgEnvironmentIds.has(env)) {
+      throw new Error(`Invalid environment: ${env}`);
+    }
+  });
+  const filteredEnvironmentsEnabled = Object.fromEntries(
+    Object.entries(environmentsEnabled).filter(([env]) =>
+      environmentIds.includes(env),
+    ),
+  );
+
+  // Publish permission is only required for environments whose enabled state
+  // differs from the live feature — those are the ones a future publish of
+  // this draft would actually flip.
+  const envsRequiringPublish = Object.entries(filteredEnvironmentsEnabled)
+    .filter(
+      ([env, enabled]) =>
+        (feature.environmentSettings?.[env]?.enabled ?? false) !== enabled,
+    )
+    .map(([env]) => env);
+
+  if (
+    !context.permissions.canUpdateFeature(feature, {}) ||
+    !context.permissions.canManageFeatureDrafts(feature) ||
+    (envsRequiringPublish.length > 0 &&
+      !context.permissions.canPublishFeature(feature, envsRequiringPublish))
+  ) {
+    context.permissions.throwPermissionError();
+  }
+
+  const importedRules = cloneDeep(rules);
+  addIdsToFlatRules(importedRules, feature.id);
+
+  const newDraft = await createRevision({
+    context,
+    feature,
+    user: context.auditUser,
+    baseVersion: feature.version,
+    comment: comment ?? "",
+    title,
+    environments: environmentIds,
+    publish: false,
+    changes: {
+      rules: importedRules,
+      environmentsEnabled: filteredEnvironmentsEnabled,
+    },
+    org,
+    canBypassApprovalChecks: false,
+  });
+
+  void req
+    .audit({
+      event: "feature.revision.create",
+      entity: { object: "feature", id: feature.id },
+      details: auditDetailsCreate({
+        featureId: feature.id,
+        version: newDraft.version,
+        baseVersion: newDraft.baseVersion,
+        comment: newDraft.comment,
+        importedRules: importedRules.length,
       }),
     })
     .catch((e) =>

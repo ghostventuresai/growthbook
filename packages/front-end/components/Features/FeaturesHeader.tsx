@@ -8,8 +8,9 @@ import { filterEnvironmentsByFeature, isDefined } from "shared/util";
 import { getDemoDatasourceProjectIdForOrganization } from "shared/demo-datasource";
 import { BsThreeDotsVertical } from "react-icons/bs";
 import { PiEye, PiWarning } from "react-icons/pi";
-import { HoldoutInterface } from "shared/validators";
+import { HoldoutInterface, SafeRolloutInterface } from "shared/validators";
 import { MinimalFeatureRevisionInterface } from "shared/types/feature-revision";
+import { ExperimentInterfaceStringDates } from "shared/types/experiment";
 import Text from "@/ui/Text";
 import Heading from "@/ui/Heading";
 import { useUser } from "@/services/UserContext";
@@ -46,6 +47,7 @@ import {
 } from "@/ui/DropdownMenu";
 import { useFeatureStaleStates } from "@/hooks/useFeatureStaleStates";
 import { useScrollPosition } from "@/hooks/useScrollPosition";
+import { buildFeatureConfigurationClipboardPayload } from "@/services/feature-configuration-clipboard";
 import FeatureArchiveModal from "./FeatureArchiveModal";
 import FeatureDeleteModal from "./FeatureDeleteModal";
 import AddToHoldoutModal from "./AddToHoldoutModal";
@@ -60,6 +62,8 @@ export default function FeaturesHeader({
   setEditFeatureInfoModal,
   holdout,
   isReadOnly = false,
+  experiments,
+  safeRollouts,
 }: {
   feature: FeatureInterface;
   mutate: () => Promise<unknown>;
@@ -71,6 +75,8 @@ export default function FeaturesHeader({
   setEditFeatureInfoModal: (open: boolean) => void;
   holdout: HoldoutInterface | undefined;
   isReadOnly?: boolean;
+  experiments?: ExperimentInterfaceStringDates[];
+  safeRollouts?: SafeRolloutInterface[];
 }) {
   const router = useRouter();
   const projectId = feature?.project;
@@ -82,6 +88,9 @@ export default function FeaturesHeader({
   const [addToHoldoutModal, setAddToHoldoutModal] = useState(false);
   const [archiveModal, setArchiveModal] = useState(false);
   const [deleteModal, setDeleteModal] = useState(false);
+  const [copyFeatureConfigMessage, setCopyFeatureConfigMessage] = useState<
+    "success" | "error" | null
+  >(null);
   const [dropdownOpen, setDropdownOpen] = useState(false);
   const [staleStatusOpen, setStaleStatusOpen] = useState(false);
   const [showImplementation, setShowImplementation] = useState(firstFeature);
@@ -114,6 +123,7 @@ export default function FeaturesHeader({
     getProjectById,
     project: currentProject,
     projects,
+    savedGroups,
   } = useDefinitions();
   const { holdouts } = useHoldouts(feature.project);
   const holdoutsEnabled = hasCommercialFeature("holdouts");
@@ -187,6 +197,65 @@ export default function FeaturesHeader({
     await staleHook.fetchSome([feature.id]);
   };
 
+  useEffect(() => {
+    if (!copyFeatureConfigMessage) return;
+
+    const timer = window.setTimeout(() => {
+      setCopyFeatureConfigMessage(null);
+    }, 3000);
+
+    return () => window.clearTimeout(timer);
+  }, [copyFeatureConfigMessage]);
+
+  const copyFeatureConfiguration = async () => {
+    setDropdownOpen(false);
+    try {
+      // Enrich the clipboard payload with the source org's names for any
+      // referenced experiments / saved groups / safe rollouts so the import-
+      // time mapping UI can show useful context to the destination user.
+      const experimentsLookup = new Map(
+        (experiments ?? []).map((e) => [
+          e.id,
+          { name: e.name, hypothesis: e.hypothesis },
+        ]),
+      );
+      const savedGroupsLookup = new Map(
+        savedGroups.map((sg) => [
+          sg.id,
+          {
+            groupName: sg.groupName,
+            type: sg.type,
+            attributeKey: sg.attributeKey,
+          },
+        ]),
+      );
+      const safeRolloutsLookup = new Map(
+        (safeRollouts ?? []).map((sr) => [
+          sr.id,
+          { featureId: sr.featureId, environment: sr.environment },
+        ]),
+      );
+      const environmentsLookup = new Map(
+        allEnvironments.map((env) => [
+          env.id,
+          { description: env.description },
+        ]),
+      );
+
+      await navigator.clipboard.writeText(
+        buildFeatureConfigurationClipboardPayload(feature, {
+          experiments: experimentsLookup,
+          savedGroups: savedGroupsLookup,
+          safeRollouts: safeRolloutsLookup,
+          environments: environmentsLookup,
+        }),
+      );
+      setCopyFeatureConfigMessage("success");
+    } catch {
+      setCopyFeatureConfigMessage("error");
+    }
+  };
+
   const project = getProjectById(projectId || "");
   const projectName = project?.name || null;
   const projectIsDeReferenced = projectId && !projectName;
@@ -248,6 +317,9 @@ export default function FeaturesHeader({
             }}
           >
             Audit history
+          </DropdownMenuItem>
+          <DropdownMenuItem onClick={copyFeatureConfiguration}>
+            Copy feature configuration
           </DropdownMenuItem>
           <DropdownSubMenu
             trigger={
@@ -398,6 +470,16 @@ export default function FeaturesHeader({
                   />
                 </Flex>
               </Flex>
+            </Callout>
+          )}
+          {copyFeatureConfigMessage === "success" && (
+            <Callout status="success" mb="3">
+              Feature configuration copied to clipboard.
+            </Callout>
+          )}
+          {copyFeatureConfigMessage === "error" && (
+            <Callout status="error" mb="3">
+              Unable to copy feature configuration to clipboard.
             </Callout>
           )}
 
