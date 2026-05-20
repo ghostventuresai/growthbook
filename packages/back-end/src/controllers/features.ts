@@ -41,6 +41,8 @@ import {
   RevisionRampAction,
   RevisionRampCreateAction,
   RevisionRampDetachAction,
+  RevisionRampUpdateAction,
+  RampStepAction,
 } from "shared/validators";
 import { FeatureUsageLookback } from "shared/types/integrations";
 import {
@@ -197,11 +199,18 @@ import {
   validateCustomFieldsForSection,
 } from "back-end/src/util/custom-fields";
 import { getInitialFeatureJsonSchema } from "back-end/src/util/feature-json-schema";
-import {
-  advanceUntilBlocked,
-  applyRampStartActions,
-  computeNextProcessAt,
-} from "back-end/src/services/rampSchedule";
+
+function normalizeRampStepAction(a: {
+  targetType?: string;
+  targetId?: string;
+  patch: Record<string, unknown>;
+}): RampStepAction {
+  return {
+    targetType: "feature-rule",
+    targetId: a.targetId ?? "",
+    patch: a.patch as RampStepAction["patch"],
+  };
+}
 
 /**
  * Routes an envelope change through the revision system.
@@ -1499,13 +1508,15 @@ export async function postFeaturePublish(
     }
   }
 
-  const updatedFeature = await publishRevision(
+  const updatedFeature = await publishRevision({
     context,
     feature,
     revision,
-    mergeResult.result,
+    result: mergeResult.result,
     comment,
-  );
+    bypassLockdown:
+      !!adminOverride && context.permissions.canBypassApprovalChecks(feature),
+  });
 
   await req.audit({
     event: "feature.publish",
@@ -1549,8 +1560,14 @@ export async function postFeaturePublish(
     // Throwing aborts the experiment status transition; the already-published
     // current feature stays live. Closing this gap fully would require cross-
     // collection transactions.
+    const adminBypass =
+      !!adminOverride && context.permissions.canBypassApprovalChecks(feature);
     const publishResult: PendingDraftPublishResult =
-      await publishPendingFeatureDraftsForExperiment(context, reloadedExp);
+      await publishPendingFeatureDraftsForExperiment(
+        context,
+        reloadedExp,
+        adminBypass,
+      );
     if (publishResult.failed.length > 0) {
       throw new Error(formatPendingDraftFailureMessage(publishResult.failed));
     }
@@ -1814,12 +1831,13 @@ export async function postFeatureRevert(
   });
 
   await assertCanAutoPublish(context, feature, newRevision);
-  const updatedFeature = await publishRevision(
+  const updatedFeature = await publishRevision({
     context,
     feature,
-    newRevision,
-    mergeChanges,
-  );
+    revision: newRevision,
+    result: mergeChanges,
+    bypassLockdown: context.permissions.canBypassApprovalChecks(feature),
+  });
 
   await req.audit({
     event: "feature.revert",
@@ -2084,11 +2102,6 @@ export async function postFeatureRule(
   const environments = filterEnvironmentsByFeature(allEnvironments, feature);
   const environmentIds = environments.map((e) => e.id);
 
-  // Empty `selectedEnvironments` is allowed for non-safe-rollout rules — the
-  // resulting rule has `allEnvironments: false, environments: []` and is
-  // surfaced in the UI with a "No environments" badge until the user adds one.
-  // Safe-rollout still requires exactly one env (enforced below).
-
   selectedEnvironments.forEach((env) => {
     if (!environmentIds.includes(env)) {
       throw new Error("Invalid environment");
@@ -2103,16 +2116,6 @@ export async function postFeatureRule(
   }
 
   if (rule.type === "safe-rollout") {
-    const environment = selectedEnvironments[0];
-    if (!environment) {
-      throw new Error("Safe Rollout rules require an environment");
-    }
-    if (selectedEnvironments.length > 1) {
-      throw new Error(
-        "Safe Rollout rules can only be applied to a single environment",
-      );
-    }
-
     if (!context.hasPremiumFeature("safe-rollout")) {
       throw new Error(`Safe Rollout rules is a premium feature.`);
     }
@@ -2122,7 +2125,6 @@ export async function postFeatureRule(
       context,
     );
 
-    // Set default status for safe rollout rule
     rule.status = "running";
     rule.seed = rule.seed || uuidv4();
     rule.trackingKey =
@@ -2130,7 +2132,6 @@ export async function postFeatureRule(
 
     const safeRollout = await context.models.safeRollout.create({
       ...validatedSafeRolloutFields,
-      environment,
       featureId: feature.id,
       status: rule.status,
       autoSnapshots: true,
@@ -2223,14 +2224,36 @@ export async function postFeatureRule(
       const createAction: RevisionRampCreateAction = {
         mode: "create",
         name: rampSchedulePayload.name,
-        steps: rampSchedulePayload.steps as RevisionRampCreateAction["steps"],
-        // null = explicitly cleared (no end actions); undefined = not set (fall back to template)
-        endActions:
-          rampSchedulePayload.endActions as RevisionRampCreateAction["endActions"],
+        steps: (rampSchedulePayload.steps ?? []).map(
+          (s: {
+            interval?: number | null;
+            actions?: unknown[];
+            approvalNotes?: string | null;
+            monitored?: boolean;
+            holdConditions?: Record<string, unknown>;
+          }) => ({
+            interval: s.interval ?? null,
+            actions: (s.actions ?? []).map((a: unknown) =>
+              normalizeRampStepAction(a as { patch: Record<string, unknown> }),
+            ),
+            approvalNotes: s.approvalNotes ?? undefined,
+            monitored: !!s.monitored,
+            holdConditions: s.holdConditions as
+              | RevisionRampCreateAction["steps"][number]["holdConditions"]
+              | undefined,
+          }),
+        ),
+        startActions: rampSchedulePayload.startActions?.map((a: unknown) =>
+          normalizeRampStepAction(a as { patch: Record<string, unknown> }),
+        ),
+        endActions: rampSchedulePayload.endActions?.map((a: unknown) =>
+          normalizeRampStepAction(a as { patch: Record<string, unknown> }),
+        ),
         startDate:
           rampSchedulePayload.startDate as RevisionRampCreateAction["startDate"],
-        endCondition: (rampSchedulePayload.endCondition ??
-          undefined) as RevisionRampCreateAction["endCondition"],
+        cutoffDate: rampSchedulePayload.cutoffDate,
+        monitoringConfig: rampSchedulePayload.monitoringConfig,
+        lockdownConfig: rampSchedulePayload.lockdownConfig,
         ruleId: rule.id,
       };
       rampActionsUpdate = createAction;
@@ -2695,13 +2718,14 @@ export async function postFeatureExperimentRefRule(
         `Unable to auto-publish: please resolve conflicts on draft #${updatedRevision.version} before publishing.`,
       );
     }
-    const updatedFeature = await publishRevision(
+    const updatedFeature = await publishRevision({
       context,
       feature,
-      updatedRevision,
-      mergeResult.result,
-      `Add experiment rule for "${experiment.name}"`,
-    );
+      revision: updatedRevision,
+      result: mergeResult.result,
+      comment: `Add experiment rule for "${experiment.name}"`,
+      bypassLockdown: context.permissions.canBypassApprovalChecks(feature),
+    });
     await req.audit({
       event: "feature.publish",
       entity: { object: "feature", id: feature.id },
@@ -2952,8 +2976,12 @@ export async function postFeatureSchema(
   );
   if (autoPublish) {
     await assertCanAutoPublish(context, feature, draft);
-    await publishRevision(context, feature, draft, {
-      metadata: { jsonSchema },
+    await publishRevision({
+      context,
+      feature,
+      revision: draft,
+      result: { metadata: { jsonSchema } },
+      bypassLockdown: context.permissions.canBypassApprovalChecks(feature),
     });
   }
   return res.status(200).json({ status: 200, draftVersion: draft.version });
@@ -3082,13 +3110,14 @@ export async function putSafeRolloutStatus(
         }
       }
     }
-    const updatedFeature = await publishRevision(
+    const updatedFeature = await publishRevision({
       context,
       feature,
       revision,
-      mergeResult.result,
-      "auto-publish status change",
-    );
+      result: mergeResult.result,
+      comment: "auto-publish status change",
+      bypassLockdown: context.permissions.canBypassApprovalChecks(feature),
+    });
 
     await req.audit({
       event: "feature.publish",
@@ -3222,6 +3251,7 @@ export async function putFeatureRule(
 
   let rampActionsUpdate:
     | RevisionRampCreateAction
+    | RevisionRampUpdateAction
     | RevisionRampDetachAction
     | undefined;
   if (rampSchedulePayload) {
@@ -3229,14 +3259,36 @@ export async function putFeatureRule(
       const createAction: RevisionRampCreateAction = {
         mode: "create",
         name: rampSchedulePayload.name,
-        steps: rampSchedulePayload.steps as RevisionRampCreateAction["steps"],
-        // null = explicitly cleared (no end actions); undefined = not set (fall back to template)
-        endActions:
-          rampSchedulePayload.endActions as RevisionRampCreateAction["endActions"],
+        steps: (rampSchedulePayload.steps ?? []).map(
+          (s: {
+            interval?: number | null;
+            actions?: unknown[];
+            approvalNotes?: string | null;
+            monitored?: boolean;
+            holdConditions?: Record<string, unknown>;
+          }) => ({
+            interval: s.interval ?? null,
+            actions: (s.actions ?? []).map((a: unknown) =>
+              normalizeRampStepAction(a as { patch: Record<string, unknown> }),
+            ),
+            approvalNotes: s.approvalNotes ?? undefined,
+            monitored: !!s.monitored,
+            holdConditions: s.holdConditions as
+              | RevisionRampCreateAction["steps"][number]["holdConditions"]
+              | undefined,
+          }),
+        ),
+        startActions: rampSchedulePayload.startActions?.map((a: unknown) =>
+          normalizeRampStepAction(a as { patch: Record<string, unknown> }),
+        ),
+        endActions: rampSchedulePayload.endActions?.map((a: unknown) =>
+          normalizeRampStepAction(a as { patch: Record<string, unknown> }),
+        ),
         startDate:
           rampSchedulePayload.startDate as RevisionRampCreateAction["startDate"],
-        endCondition: (rampSchedulePayload.endCondition ??
-          undefined) as RevisionRampCreateAction["endCondition"],
+        cutoffDate: rampSchedulePayload.cutoffDate,
+        monitoringConfig: rampSchedulePayload.monitoringConfig,
+        lockdownConfig: rampSchedulePayload.lockdownConfig,
         ruleId,
       };
       rampActionsUpdate = createAction;
@@ -3253,6 +3305,44 @@ export async function putFeatureRule(
         };
         rampActionsUpdate = detachAction;
       }
+    } else if (rampSchedulePayload.mode === "update") {
+      const updateAction: RevisionRampUpdateAction = {
+        mode: "update",
+        rampScheduleId: rampSchedulePayload.rampScheduleId,
+        name: rampSchedulePayload.name,
+        steps: (rampSchedulePayload.steps ?? []).map(
+          (s: {
+            interval?: number | null;
+            actions?: unknown[];
+            approvalNotes?: string | null;
+            monitored?: boolean;
+            holdConditions?: Record<string, unknown>;
+          }) => ({
+            interval: s.interval ?? null,
+            actions: (s.actions ?? []).map((a: unknown) =>
+              normalizeRampStepAction(a as { patch: Record<string, unknown> }),
+            ),
+            approvalNotes: s.approvalNotes ?? undefined,
+            monitored: !!s.monitored,
+            holdConditions: s.holdConditions as
+              | RevisionRampCreateAction["steps"][number]["holdConditions"]
+              | undefined,
+          }),
+        ),
+        startActions: rampSchedulePayload.startActions?.map((a: unknown) =>
+          normalizeRampStepAction(a as { patch: Record<string, unknown> }),
+        ),
+        endActions: rampSchedulePayload.endActions?.map((a: unknown) =>
+          normalizeRampStepAction(a as { patch: Record<string, unknown> }),
+        ),
+        startDate:
+          rampSchedulePayload.startDate as RevisionRampCreateAction["startDate"],
+        cutoffDate: rampSchedulePayload.cutoffDate,
+        monitoringConfig: rampSchedulePayload.monitoringConfig,
+        lockdownConfig: rampSchedulePayload.lockdownConfig,
+        ruleId,
+      };
+      rampActionsUpdate = updateAction;
     }
     // "clear" removes any pending ramp action for this rule without adding a new one
   }
@@ -3274,12 +3364,13 @@ export async function putFeatureRule(
 
   const combinedChanges: Record<string, unknown> = { rules: nextRules };
   if (rampSchedulePayload?.mode === "clear") {
-    // Strip any pending create/detach action for this rule.
+    // Strip any pending ramp action for this rule.
     const existingActions = revision.rampActions ?? [];
     combinedChanges.rampActions = existingActions.filter(
       (a) =>
         !(
           (a.mode === "create" && a.ruleId === ruleId) ||
+          (a.mode === "update" && a.ruleId === ruleId) ||
           (a.mode === "detach" && a.ruleId === ruleId)
         ),
     );
@@ -3289,6 +3380,7 @@ export async function putFeatureRule(
       (a) =>
         !(
           (a.mode === "create" && a.ruleId === rampActionsUpdate!.ruleId) ||
+          (a.mode === "update" && a.ruleId === rampActionsUpdate!.ruleId) ||
           (a.mode === "detach" && a.ruleId === rampActionsUpdate!.ruleId)
         ),
     );
@@ -3316,111 +3408,11 @@ export async function putFeatureRule(
     { environments: ruleChangedEnvs },
   );
 
-  // Handle real-time "update" mode separately (operates on live schedule, not revision-bound)
-  // Gracefully skip if the schedule no longer exists (e.g., was deleted or reverted away).
-  if (rampSchedulePayload && rampSchedulePayload.mode === "update") {
-    const existing = await context.models.rampSchedules.getById(
-      rampSchedulePayload.rampScheduleId,
-    );
-    if (existing && ["pending", "ready", "paused"].includes(existing.status)) {
-      const updates: Record<string, unknown> = {};
-      // Remap "t1" placeholder targetId references to the real target UUID.
-      // The frontend always uses "t1" when building step/condition actions; the
-      // actual UUID was assigned at schedule creation and must be preserved.
-      const primaryTargetId = existing.targets.find(
-        (t) => t.status === "active",
-      )?.id;
-      const remapT1 = <T extends { targetId: string }>(a: T): T =>
-        primaryTargetId && a.targetId === "t1"
-          ? { ...a, targetId: primaryTargetId }
-          : a;
-      if (rampSchedulePayload.name !== undefined)
-        updates.name = rampSchedulePayload.name;
-      if (rampSchedulePayload.steps !== undefined) {
-        updates.steps = rampSchedulePayload.steps.map((step) => ({
-          ...step,
-          actions: (step.actions ?? []).map(remapT1),
-        }));
-      }
-      // Process endCondition/endActions before startDate so the "start now"
-      // path below (clear startDate while status is "ready") carries any
-      // simultaneously-submitted end fields through `...updates` instead of
-      // silently dropping them.
-      if (rampSchedulePayload.endCondition !== undefined) {
-        const ec = rampSchedulePayload.endCondition;
-        if (!ec) {
-          updates.endCondition = null;
-        } else {
-          const rawTrigger = ec.trigger;
-          const trigger = rawTrigger
-            ? { type: "scheduled" as const, at: new Date(rawTrigger.at) }
-            : undefined;
-          updates.endCondition = { trigger };
-        }
-      }
-      if (rampSchedulePayload.endActions !== undefined) {
-        updates.endActions = rampSchedulePayload.endActions.map(remapT1);
-      }
-      if ("startDate" in rampSchedulePayload) {
-        const nextStartDate = rampSchedulePayload.startDate
-          ? new Date(rampSchedulePayload.startDate)
-          : null;
-        // Clearing startDate on a "ready" schedule means "start now" —
-        // transition to running and apply start actions so the rule enables.
-        if (nextStartDate === null && existing.status === "ready") {
-          const now = new Date();
-          const initialNextStepAt = existing.steps.length > 0 ? now : null;
-          await context.models.rampSchedules.updateById(existing.id, {
-            ...updates,
-            startDate: null,
-            status: "running",
-            startedAt: now,
-            phaseStartedAt: now,
-            nextStepAt: initialNextStepAt,
-            nextProcessAt: computeNextProcessAt({
-              status: "running",
-              nextStepAt: initialNextStepAt,
-              endCondition:
-                updates.endCondition !== undefined
-                  ? (updates.endCondition as typeof existing.endCondition)
-                  : existing.endCondition,
-            }),
-          });
-          const refreshed = await context.models.rampSchedules.getById(
-            existing.id,
-          );
-          if (refreshed) {
-            // For simple schedules this enables the rule. For ramps with steps
-            // it's a no-op — advanceUntilBlocked will fire step 0 (which folds
-            // enabled:true into the same revision as the step's patches).
-            await applyRampStartActions(context, refreshed);
-            await advanceUntilBlocked(context, refreshed, now);
-          }
-          // The "start now" path is a live operation on the schedule, not a
-          // draft edit — skip the rest of the update block (which would
-          // overwrite our status/startedAt updates) and return the current
-          // draft version directly so the frontend stays in sync.
-          res.status(200).json({
-            status: 200,
-            version: revision.version,
-          });
-          return;
-        }
-        updates.startDate = nextStartDate;
-      }
-      updates.nextProcessAt = computeNextProcessAt({
-        status: existing.status,
-        nextStepAt: existing.nextStepAt,
-        endCondition: (updates.endCondition !== undefined
-          ? updates.endCondition
-          : existing.endCondition) as typeof existing.endCondition,
-        startDate: (updates.startDate !== undefined
-          ? updates.startDate
-          : existing.startDate) as typeof existing.startDate,
-      });
-      await context.models.rampSchedules.updateById(existing.id, updates);
-    }
-  }
+  // Schedule edits flow through draft revisions: `mode: "update"` enqueues a
+  // RevisionRampUpdateAction above (see L3248) which createRampSchedulesForRevision
+  // applies at publish time. Clearing startDate on a ready schedule triggers
+  // the "start now" path in createRampSchedulesForRevision, which transitions
+  // ready → running immediately when the revision publishes.
 
   // If editing an experiment-ref rule, keep pendingFeatureDrafts in sync.
   const editedRule = (updatedRevisionAfterRuleEdit ?? revision).rules?.find(
@@ -3605,8 +3597,12 @@ export async function postFeatureToggle(
     });
 
     await assertCanAutoPublish(context, feature, revision);
-    await publishRevision(context, feature, revision, {
-      environmentsEnabled: changes,
+    await publishRevision({
+      context,
+      feature,
+      revision,
+      result: { environmentsEnabled: changes },
+      bypassLockdown: context.permissions.canBypassApprovalChecks(feature),
     });
 
     await req.audit({
@@ -4068,12 +4064,13 @@ export async function putFeature(
     let updatedFeature: FeatureInterface = feature;
     if (autoPublish) {
       await assertCanAutoPublish(context, feature, draft);
-      updatedFeature = await publishRevision(
+      updatedFeature = await publishRevision({
         context,
         feature,
-        draft,
-        envelopeChanges,
-      );
+        revision: draft,
+        result: envelopeChanges,
+        bypassLockdown: context.permissions.canBypassApprovalChecks(feature),
+      });
     }
     // Keep the tag autocomplete table in sync (side-effect; revision already captures the values).
     if (metadataUpdates.tags !== undefined) {
@@ -4330,12 +4327,13 @@ export async function postFeatureArchive(
 
   if (autoPublish) {
     await assertCanAutoPublish(context, feature, draft);
-    const updatedFeature = await publishRevision(
+    const updatedFeature = await publishRevision({
       context,
       feature,
-      draft,
-      archiveChanges,
-    );
+      revision: draft,
+      result: archiveChanges,
+      bypassLockdown: context.permissions.canBypassApprovalChecks(feature),
+    });
     // Re-fetch so the payload reflects the post-publish status ("published").
     const publishedRevision =
       (await getRevision({
@@ -4624,13 +4622,35 @@ export async function getFeatureById(
       experimentsMap.set(exp.id, exp);
     });
   }
-  if (hasSafeRollout) {
+  // find active ramp schedules for this feature (before safe rollouts so we
+  // can check for ramp-linked safe rollout IDs).
+  const now = Date.now();
+  const rampSchedules = (
+    await context.models.rampSchedules.getAllByFeatureId(feature.id)
+  ).map((rs) =>
+    rs.startedAt ? { ...rs, elapsedMs: now - rs.startedAt.getTime() } : rs,
+  );
+
+  // Also check ramp schedules for linked safe rollouts (v2 monitoring).
+  const rampLinkedSrIds = rampSchedules
+    .map((rs) => rs.safeRolloutId)
+    .filter((id): id is string => !!id);
+
+  if (hasSafeRollout || rampLinkedSrIds.length > 0) {
     const safeRollouts = await context.models.safeRollout.getAllByFeatureId(
       feature.id,
     );
     safeRollouts.forEach((safeRollout: SafeRolloutInterface) => {
       safeRolloutMap.set(safeRollout.id, safeRollout);
     });
+    // Ensure ramp-linked safe rollouts are included even if getAllByFeatureId
+    // missed them (e.g. featureId mismatch in legacy data).
+    for (const srId of rampLinkedSrIds) {
+      if (!safeRolloutMap.has(srId)) {
+        const sr = await context.models.safeRollout.getById(srId);
+        if (sr) safeRolloutMap.set(sr.id, sr);
+      }
+    }
   }
 
   const live = fullRevisions.find((r) => r.version === feature.version);
@@ -4647,14 +4667,6 @@ export async function getFeatureById(
   if (feature.holdout) {
     holdout = await context.models.holdout.getById(feature.holdout.id);
   }
-
-  // find active ramp schedules for this feature
-  const now = Date.now();
-  const rampSchedules = (
-    await context.models.rampSchedules.getAllByFeatureId(feature.id)
-  ).map((rs) =>
-    rs.startedAt ? { ...rs, elapsedMs: now - rs.startedAt.getTime() } : rs,
-  );
 
   res.status(200).json({
     status: 200,
@@ -4916,8 +4928,12 @@ export async function toggleStaleFFDetectionForFeature(
       org: context.org,
     });
     await assertCanAutoPublish(context, feature, revision);
-    await publishRevision(context, feature, revision, {
-      metadata: { neverStale },
+    await publishRevision({
+      context,
+      feature,
+      revision,
+      result: { metadata: { neverStale } },
+      bypassLockdown: context.permissions.canBypassApprovalChecks(feature),
     });
     return res
       .status(200)

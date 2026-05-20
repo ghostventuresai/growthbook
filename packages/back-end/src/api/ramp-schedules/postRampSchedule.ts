@@ -6,6 +6,7 @@ import {
   RampScheduleInterface,
   RampScheduleTemplateInterface,
   RampStepAction,
+  stepHoldConditions,
 } from "shared/validators";
 import type { FeatureInterface } from "shared/types/feature";
 import { createApiRequestHandler } from "back-end/src/util/handler";
@@ -13,6 +14,7 @@ import { getFeature } from "back-end/src/models/FeatureModel";
 import { rampScheduleToApiInterface } from "back-end/src/models/RampScheduleModel";
 import {
   dispatchRampEvent,
+  getStartActionsFromRules,
   remapTemplateActions,
 } from "back-end/src/services/rampSchedule";
 import { resolveRampTarget } from "back-end/src/util/flattenRules";
@@ -25,18 +27,29 @@ const postBodyAction = z.object({
 });
 type PostBodyAction = z.infer<typeof postBodyAction>;
 
-// Tight ISO datetime validation for all ramp date fields so bad strings
-// fail here rather than downstream in `new Date()`.
-const apiRampTrigger = z.union([
-  z.object({ type: z.literal("interval"), seconds: z.number().positive() }),
-  z.object({ type: z.literal("approval") }),
-  z.object({ type: z.literal("scheduled"), at: z.string().datetime() }),
-]);
+function normalizeMonitoringConfig(
+  monitoringConfig:
+    | RampScheduleInterface["monitoringConfig"]
+    | null
+    | undefined,
+) {
+  if (!monitoringConfig) return monitoringConfig ?? null;
+  if (!monitoringConfig.monitoringMode) return monitoringConfig;
+  return {
+    ...monitoringConfig,
+    autoUpdate: monitoringConfig.monitoringMode === "auto",
+  };
+}
 
+// New unified step shape: `interval` is the hold duration in seconds (null
+// means no time gate). Pure approval steps use
+// `{ interval: null, holdConditions: { requiresApproval: true } }`.
 const postBodyStep = z.object({
-  trigger: apiRampTrigger,
+  interval: z.number().positive().nullable(),
   actions: z.array(postBodyAction).optional().default([]),
   approvalNotes: z.string().nullish(),
+  monitored: z.boolean().default(false),
+  holdConditions: stepHoldConditions.optional(),
 });
 
 const postRampScheduleValidator = {
@@ -53,15 +66,28 @@ const postRampScheduleValidator = {
       ruleId: z.string().optional(),
       environment: z.string().optional(),
       steps: z.array(postBodyStep).optional(),
+      startActions: z.array(postBodyAction).optional(),
       endActions: z.array(postBodyAction).optional(),
       startDate: z.string().datetime().optional().nullable(),
-      endCondition: z
+      cutoffDate: z.string().datetime().optional().nullable(),
+      monitoringConfig: z
         .object({
-          trigger: z
-            .object({ type: z.literal("scheduled"), at: z.string().datetime() })
+          datasourceId: z.string(),
+          exposureQueryId: z.string(),
+          guardrailMetricIds: z.array(z.string()).min(1),
+          signalMetricIds: z.array(z.string()).optional(),
+          monitoringMode: z.enum(["auto", "manual"]).optional(),
+          autoUpdate: z.boolean().optional(),
+          autoRollback: z.boolean().optional(),
+          updateScheduleMinutes: z.number().positive().optional().nullable(),
+          srmAction: z.enum(["warn", "hold", "rollback"]).optional(),
+          noTrafficAction: z.enum(["warn", "hold", "rollback"]).optional(),
+          multipleExposureAction: z
+            .enum(["warn", "hold", "rollback"])
             .optional(),
         })
-        .optional(),
+        .nullish(),
+      lockdownConfig: z.object({ mode: z.enum(["none", "locked"]) }).optional(),
       templateId: z.string().optional(),
     })
     .superRefine((data, ctx) => {
@@ -83,20 +109,24 @@ const postRampScheduleValidator = {
       // `rule.id` is uniquely sufficient within a feature's unified rule list;
       // env is a deprecated pre-v2 disambiguator. See `rampTarget` in
       // shared/validators.
+      if (data.steps) {
+        for (let i = 0; i < data.steps.length; i++) {
+          const step = data.steps[i];
+          if (!step.monitored) continue;
+          for (const action of step.actions) {
+            if (action.patch.coverage === 0) {
+              ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                message:
+                  "Monitored steps must have coverage greater than 0. There is nothing to monitor at 0% traffic.",
+                path: ["steps", i],
+              });
+            }
+          }
+        }
+      }
     }),
 };
-
-function normalizeApiTrigger(
-  trigger: z.infer<typeof apiRampTrigger>,
-): RampScheduleInterface["steps"][number]["trigger"] {
-  if (trigger.type === "scheduled") {
-    return { type: "scheduled", at: new Date(trigger.at) };
-  }
-  if (trigger.type === "interval") {
-    return { type: "interval", seconds: trigger.seconds };
-  }
-  return { type: "approval" };
-}
 
 function normalizeAction(action: PostBodyAction): RampStepAction {
   return {
@@ -190,18 +220,20 @@ export const postRampSchedule = createApiRequestHandler(
   const resolvedSteps: RampScheduleInterface["steps"] = (() => {
     if (body.steps !== undefined) {
       return body.steps.map((s) => ({
-        trigger: normalizeApiTrigger(s.trigger),
+        interval: s.interval,
         actions: s.actions.map((a) =>
           hasTarget
             ? injectTarget(a, targetId!, body.ruleId!)
             : normalizeAction(a),
         ),
         approvalNotes: s.approvalNotes ?? undefined,
+        monitored: s.monitored,
+        holdConditions: s.holdConditions ?? undefined,
       }));
     }
     if (template && hasTarget) {
       return template.steps.map((s) => ({
-        trigger: s.trigger,
+        interval: s.interval,
         actions: remapTemplateActions(
           s.actions,
           targetId!,
@@ -209,6 +241,8 @@ export const postRampSchedule = createApiRequestHandler(
           feature!.valueType,
         ),
         approvalNotes: s.approvalNotes ?? undefined,
+        monitored: !!s.monitored,
+        holdConditions: s.holdConditions ?? undefined,
       }));
     }
     return [];
@@ -241,11 +275,25 @@ export const postRampSchedule = createApiRequestHandler(
     return undefined;
   })();
 
-  const rawEndTrigger = body.endCondition?.trigger;
-  const endTrigger = rawEndTrigger
-    ? { type: "scheduled" as const, at: new Date(rawEndTrigger.at) }
-    : undefined;
-  const endCondition = endTrigger ? { trigger: endTrigger } : undefined;
+  const resolvedStartActions: RampStepAction[] | undefined = (() => {
+    if (body.startActions !== undefined) {
+      return body.startActions.map((a) =>
+        hasTarget
+          ? injectTarget(a, targetId!, body.ruleId!)
+          : normalizeAction(a),
+      );
+    }
+    if (hasTarget) {
+      const actions = getStartActionsFromRules({
+        rules: feature!.rules ?? [],
+        targetId: targetId!,
+        ruleId: body.ruleId!,
+        environment: body.environment,
+      });
+      return actions.length > 0 ? actions : undefined;
+    }
+    return undefined;
+  })();
 
   const defaultName = `Ramp schedule \u2013 ${new Date().toLocaleDateString(
     "en-US",
@@ -272,10 +320,15 @@ export const postRampSchedule = createApiRequestHandler(
           },
         ]
       : [],
+    startActions: resolvedStartActions,
     steps: resolvedSteps,
     endActions: resolvedEndActions,
     startDate,
-    endCondition,
+    cutoffDate: body.cutoffDate ? new Date(body.cutoffDate) : null,
+    monitoringConfig: normalizeMonitoringConfig(
+      body.monitoringConfig ?? template?.monitoringConfig ?? null,
+    ),
+    lockdownConfig: body.lockdownConfig ?? template?.lockdownConfig,
     status: hasTarget ? "ready" : "pending",
     currentStepIndex: -1,
     nextStepAt: null,

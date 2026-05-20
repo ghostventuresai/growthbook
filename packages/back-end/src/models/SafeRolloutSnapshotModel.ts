@@ -13,6 +13,7 @@ import {
   checkAndRollbackSafeRollout,
   updateRampUpSchedule,
 } from "back-end/src/enterprise/saferollouts/safeRolloutUtils";
+import { evaluateRampScheduleAfterSafeRolloutSnapshot } from "back-end/src/services/rampScheduleEvaluator";
 import { MakeModelClass } from "./BaseModel";
 
 const BaseClass = MakeModelClass({
@@ -122,6 +123,14 @@ export class SafeRolloutSnapshotModel extends BaseClass {
         await this.context.models.safeRollout.updateById(safeRollout.id, {
           analysisSummary: safeRolloutAnalysisSummary,
         });
+
+      if (safeRollout.rampScheduleId) {
+        await evaluateRampScheduleAfterSafeRolloutSnapshot(
+          this.context,
+          updatedSafeRollout,
+        );
+        return;
+      }
 
       const notificationTriggered = await notifySafeRolloutChange({
         context: this.context,

@@ -57,8 +57,11 @@ function freshState(): RampSectionState {
 // ---------------------------------------------------------------------------
 
 describe("formatRampStepSummary", () => {
-  const interval = { trigger: { type: "interval" } };
-  const approval = { trigger: { type: "approval" } };
+  const interval = { interval: 600 };
+  const approval = {
+    interval: null,
+    holdConditions: { requiresApproval: true },
+  };
 
   it("'1 step' for a single interval step", () => {
     expect(formatRampStepSummary([interval])).toBe("1 step");
@@ -92,10 +95,10 @@ describe("formatRampStepSummary", () => {
 // ---------------------------------------------------------------------------
 
 describe("buildTemplatePayload", () => {
-  it("returns name, steps, and endPatch (no startDate or endCondition)", () => {
+  it("returns name, steps, and endPatch (no startDate or cutoffDate)", () => {
     const payload = buildTemplatePayload(freshState());
     expect(payload).not.toHaveProperty("startDate");
-    expect(payload).not.toHaveProperty("endCondition");
+    expect(payload).not.toHaveProperty("cutoffDate");
     expect(payload).toHaveProperty("name");
     expect(payload).toHaveProperty("steps");
     expect(payload).toHaveProperty("endPatch");
@@ -110,13 +113,14 @@ describe("buildTemplatePayload", () => {
     const payload = buildTemplatePayload(state);
     // No timing info in the payload
     expect(payload).not.toHaveProperty("startDate");
-    expect(payload).not.toHaveProperty("endCondition");
+    expect(payload).not.toHaveProperty("cutoffDate");
   });
 
   it("uses placeholder IDs for target and rule (not real entity IDs)", () => {
     const payload = buildTemplatePayload(freshState());
     for (const step of payload.steps) {
       for (const action of step.actions) {
+        if (action.targetType !== "feature-rule") continue;
         expect(action.targetId).toBe(PLACEHOLDER_TARGET);
         expect(action.patch.ruleId).toBe(PLACEHOLDER_RULE);
       }
@@ -127,6 +131,28 @@ describe("buildTemplatePayload", () => {
     const state = freshState();
     const payload = buildTemplatePayload(state);
     expect(payload.steps).toHaveLength(state.steps.length);
+  });
+
+  it("persists environment scope fields for step actions and endPatch", () => {
+    const state = freshState();
+    state.steps[0].patch = {
+      ...state.steps[0].patch,
+      allEnvironments: false,
+      environments: ["dev", "staging"],
+    };
+    state.endPatch = {
+      ...state.endPatch,
+      allEnvironments: false,
+      environments: ["production"],
+    };
+
+    const payload = buildTemplatePayload(state);
+    const firstPatch = payload.steps[0]?.actions[0]?.patch;
+
+    expect(firstPatch?.allEnvironments).toBe(false);
+    expect(firstPatch?.environments).toEqual(["dev", "staging"]);
+    expect(payload.endPatch?.allEnvironments).toBe(false);
+    expect(payload.endPatch?.environments).toEqual(["production"]);
   });
 });
 
@@ -257,11 +283,52 @@ describe("templateToSectionState", () => {
     expect(state.endPatch).toEqual({ coverage: 100 });
   });
 
+  it("reconstructs environment scope from template step patches", () => {
+    const state = templateToSectionState(
+      makeStoredTemplate({
+        steps: [
+          {
+            interval: 3600,
+            actions: [
+              {
+                targetType: "feature-rule",
+                targetId: PLACEHOLDER_TARGET,
+                patch: {
+                  ruleId: PLACEHOLDER_RULE,
+                  coverage: 0.5,
+                  allEnvironments: false,
+                  environments: ["dev", "production"],
+                },
+              },
+            ],
+          },
+        ],
+      }),
+    );
+
+    expect(state.steps[0]?.patch.allEnvironments).toBe(false);
+    expect(state.steps[0]?.patch.environments).toEqual(["dev", "production"]);
+  });
+
+  it("reconstructs endPatch environment scope from template", () => {
+    const state = templateToSectionState(
+      makeStoredTemplate({
+        endPatch: {
+          allEnvironments: false,
+          environments: ["staging"],
+        },
+      }),
+    );
+
+    expect(state.endPatch.allEnvironments).toBe(false);
+    expect(state.endPatch.environments).toEqual(["staging"]);
+  });
+
   it("correctly maps step count from template", () => {
     const twoStepTemplate = makeStoredTemplate({
       steps: [
         {
-          trigger: { type: "interval", seconds: 3600 },
+          interval: 3600,
           actions: [
             {
               targetType: "feature-rule",
@@ -269,9 +336,10 @@ describe("templateToSectionState", () => {
               patch: { ruleId: PLACEHOLDER_RULE, coverage: 0.5 },
             },
           ],
+          monitored: false,
         },
         {
-          trigger: { type: "interval", seconds: 7200 },
+          interval: 7200,
           actions: [
             {
               targetType: "feature-rule",
@@ -279,6 +347,7 @@ describe("templateToSectionState", () => {
               patch: { ruleId: PLACEHOLDER_RULE, coverage: 1.0 },
             },
           ],
+          monitored: false,
         },
       ],
     });

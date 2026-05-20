@@ -2,6 +2,7 @@ import { postFeatureRevisionPublishValidator } from "shared/validators";
 import {
   autoMerge,
   checkIfRevisionNeedsReview,
+  draftDiffersFromLive,
   fillRevisionFromFeature,
   filterEnvironmentsByFeature,
   liveRevisionFromFeature,
@@ -62,6 +63,22 @@ export async function publishFeatureRevision(
     feature,
     revision,
   });
+
+  const hasLinkedPendingRamp =
+    (
+      await req.context.models.rampSchedules.findByActivatingRevision(
+        feature.id,
+        revision.version,
+      )
+    ).length > 0;
+  const hasChanges =
+    draftDiffersFromLive(revision, live, feature, environmentIds) ||
+    hasLinkedPendingRamp;
+  if (!hasChanges) {
+    throw new BadRequestError(
+      "Cannot publish: no changes detected in this revision",
+    );
+  }
 
   // Review requirements are evaluated against the post-merge state.
   const mergeResult = autoMerge(
@@ -127,13 +144,21 @@ export async function publishFeatureRevision(
     req.context.permissions.throwPermissionError();
   }
 
-  const updatedFeature = await publishRevision(
-    req.context,
+  const updatedFeature = await publishRevision({
+    context: req.context,
     feature,
     revision,
-    mergeResult.result,
-    req.body.comment ?? "",
-  );
+    result: mergeResult.result,
+    comment: req.body.comment ?? "",
+    // bypassLockdown intentionally mirrors canBypassApprovalChecks. The policy
+    // choice: anyone who can skip the revision-review queue (admins and API keys
+    // with restApiBypassesReviews) can also override a ramp lockdown. Lockdown is
+    // a safety gate against accidental live-traffic changes, not a security
+    // boundary — the same elevated trust that lets you skip review also lets you
+    // push through a lockdown. If you need a stricter separation in the future,
+    // introduce a dedicated canBypassRampLockdown() permission method here.
+    bypassLockdown: canBypass,
+  });
 
   if (
     mergeResult.result.metadata?.tags !== undefined &&

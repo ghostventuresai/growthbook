@@ -45,6 +45,7 @@ import { ExperimentInterface } from "shared/types/experiment";
 import { FeatureRevisionInterface } from "shared/types/feature-revision";
 import { SafeRolloutInterface } from "shared/types/safe-rollout";
 import { SDKPayloadKey } from "back-end/types/sdk-payload";
+import { RampMonitoredRuleInfo } from "back-end/src/models/RampScheduleModel";
 import { logger } from "back-end/src/util/logger";
 import { getApplicableEnvIds } from "./flattenRules";
 import { getCurrentEnabledState } from "./scheduleRules";
@@ -493,6 +494,7 @@ export function getFeatureDefinition({
   namespaces,
   metadataOptions,
   projectsMap,
+  rampMonitoredRuleMap,
 }: {
   feature: FeatureInterface;
   environment: string;
@@ -505,19 +507,19 @@ export function getFeatureDefinition({
     string,
     { holdout: HoldoutInterface; holdoutExperiment: ExperimentInterface }
   >;
-  capabilities?: SDKCapability[]; // undefined = all capabilities
+  capabilities?: SDKCapability[];
   savedGroupReferencesEnabled?: boolean;
   organization?: OrganizationInterface;
   savedGroupsMap?: Record<string, SavedGroupInterface>;
   includeRuleIds?: boolean;
   includeExperimentNames?: boolean;
-  /** Optional override: if provided, skips derivation from organization.settings.namespaces */
   namespaces?: Map<
     string,
     { hashAttribute?: string; seed?: string; format?: "legacy" | "multiRange" }
   >;
   metadataOptions?: MetadataOptions;
   projectsMap?: Map<string, ProjectInterface>;
+  rampMonitoredRuleMap?: Map<string, RampMonitoredRuleInfo>;
 }): FeatureDefinition | null {
   const settings = feature.environmentSettings?.[environment];
 
@@ -857,17 +859,73 @@ export function getFeatureDefinition({
             applyNamespaceToPayload(rule, r.namespace, namespacesMap);
           }
         } else if (r.type === "rollout") {
-          rule.force = getJSONValue(feature.valueType, r.value);
-          const clampedCoverage =
-            r.coverage > 1 ? 1 : r.coverage < 0 ? 0 : r.coverage;
-          // At 100% coverage, treat as a force rule so users without hashAttribute aren't excluded
-          if (clampedCoverage < 1) {
+          const monitorInfo = rampMonitoredRuleMap?.get(r.id);
+
+          // Monitored rollout rules need hashAttribute + seed to emit experiment-mode
+          // payload (tracking key, stable bucketing). If seed is missing, fall back
+          // to feature.id at payload build time (do not persist a model backfill).
+          if (monitorInfo && r.hashAttribute) {
+            const monitoredSeed = r.seed || feature.id;
+            // Reuse rollout bucketing so monitored steps do not cause variation hopping.
+            const clampedCoverage =
+              r.coverage > 1 ? 1 : r.coverage < 0 ? 0 : r.coverage;
+
+            const defaultValue = revision
+              ? (revision.defaultValue ?? feature.defaultValue)
+              : feature.defaultValue;
+
+            rule.variations = [
+              getJSONValue(feature.valueType, r.value),
+              getJSONValue(feature.valueType, defaultValue),
+            ];
+            rule.weights = [0.5, 0.5];
             rule.coverage = clampedCoverage;
-            if (r.hashAttribute) {
-              rule.hashAttribute = r.hashAttribute;
+
+            if (clampedCoverage < 1) {
+              rule.filters = [
+                {
+                  seed: monitoredSeed,
+                  attribute: r.hashAttribute,
+                  hashVersion: 1,
+                  ranges: [[0, clampedCoverage] as [number, number]],
+                },
+              ];
             }
-            if (r.seed) {
-              rule.seed = r.seed;
+
+            rule.hashAttribute = r.hashAttribute;
+            rule.seed = monitoredSeed;
+            rule.key = `ramp_${monitorInfo.rampScheduleId}`;
+            rule.meta = includeExperimentNames
+              ? [
+                  { key: "0", name: "Variation" },
+                  { key: "1", name: "Control", passthrough: true },
+                ]
+              : [{ key: "0" }, { key: "1", passthrough: true }];
+            rule.phase = "0";
+            if (includeExperimentNames)
+              rule.name = `${feature.id} - Monitored Ramp`;
+          } else {
+            if (monitorInfo && !r.hashAttribute) {
+              logger.warn(
+                {
+                  featureId: feature.id,
+                  ruleId: r.id,
+                  rampScheduleId: monitorInfo.rampScheduleId,
+                },
+                "Monitored ramp rule missing hashAttribute — falling back to force rollout payload",
+              );
+            }
+            rule.force = getJSONValue(feature.valueType, r.value);
+            const clampedCoverage =
+              r.coverage > 1 ? 1 : r.coverage < 0 ? 0 : r.coverage;
+            if (clampedCoverage < 1) {
+              rule.coverage = clampedCoverage;
+              if (r.hashAttribute) {
+                rule.hashAttribute = r.hashAttribute;
+              }
+              if (r.seed) {
+                rule.seed = r.seed;
+              }
             }
           }
         } else if (r.type === "safe-rollout") {

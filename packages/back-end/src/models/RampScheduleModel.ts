@@ -7,16 +7,23 @@ import {
   RampScheduleInterface,
   RampScheduleTemplateInterface,
   RampStepAction,
+  StepHoldConditions,
   rampScheduleValidator,
 } from "shared/validators";
 import { RULE_ID_ENV_SUFFIX_DELIMITER, stemRuleId } from "shared/util";
 import { rampScheduleApiSpec } from "back-end/src/api/specs/ramp-schedule.spec";
 import { getFeature } from "back-end/src/models/FeatureModel";
 import {
+  appendRampEvent,
+  assertCanUpdateLinkedSafeRolloutMonitoringConfig,
   computeNextProcessAt,
   dispatchRampEvent,
+  getEffectiveRampAutoUpdateState,
+  getRampAutoUpdatePreference,
+  getRampMonitoringMode,
+  getStartActionsFromRules,
+  syncLinkedSafeRolloutForRampState,
 } from "back-end/src/services/rampSchedule";
-import { getCollection } from "back-end/src/util/mongo.util";
 import { applyPagination } from "back-end/src/util/handler";
 import {
   rampTargetsEquivalent,
@@ -25,6 +32,27 @@ import {
 import { MakeModelClass } from "./BaseModel";
 
 export const COLLECTION_NAME = "rampschedules";
+
+export function migrateRampScheduleEndCondition<
+  T extends {
+    endCondition?: { trigger?: { type: string; at: unknown } | null } | null;
+    cutoffDate?: Date | string | null;
+  },
+>(doc: T): T {
+  if (doc.cutoffDate) {
+    return doc.endCondition ? { ...doc, endCondition: null } : doc;
+  }
+  const trigger = doc.endCondition?.trigger;
+  if (trigger?.type === "scheduled" && trigger.at) {
+    return {
+      ...doc,
+      cutoffDate:
+        trigger.at instanceof Date ? trigger.at : (trigger.at as string),
+      endCondition: null,
+    };
+  }
+  return doc;
+}
 
 const BaseClass = MakeModelClass({
   schema: rampScheduleValidator,
@@ -49,28 +77,68 @@ const BaseClass = MakeModelClass({
   },
 });
 
-// --- Date serialization helpers ---
-
 function dateToIso(d: Date | null | undefined): string | null | undefined {
   if (d === null) return null;
   if (d === undefined) return undefined;
   return d.toISOString();
 }
 
-function serializeTrigger(
-  trigger: RampScheduleInterface["steps"][number]["trigger"],
-) {
-  switch (trigger.type) {
-    case "scheduled":
-      return { type: "scheduled" as const, at: trigger.at.toISOString() };
-    case "interval":
-      return { type: "interval" as const, seconds: trigger.seconds };
-    case "approval":
-      return { type: "approval" as const };
-  }
+// Legacy step shape (pre-`interval` redesign). Kept here purely so JIT
+// migration can recognize it on read.
+type LegacyTriggerStep = {
+  trigger?:
+    | { type: "interval"; seconds: number }
+    | { type: "approval" }
+    | { type: "scheduled"; at: Date | string }
+    | null;
+  interval?: number | null;
+  holdConditions?: StepHoldConditions;
+};
+
+// Normalizes legacy `trigger` discriminated union to the unified `interval` +
+// `holdConditions.requiresApproval` shape. Idempotent on already-migrated docs.
+export function migrateRampStepTriggers<
+  T extends { steps?: LegacyTriggerStep[] | null },
+>(doc: T): T {
+  if (!doc.steps || !Array.isArray(doc.steps)) return doc;
+  let changed = false;
+  const steps = doc.steps.map((s) => {
+    if (!s || !s.trigger) return s;
+    changed = true;
+    const { trigger, ...rest } = s;
+    if (trigger.type === "interval") {
+      return { ...rest, interval: trigger.seconds };
+    }
+    if (trigger.type === "approval") {
+      return {
+        ...rest,
+        interval: null,
+        holdConditions: {
+          ...(rest.holdConditions ?? {}),
+          requiresApproval: true,
+        },
+      };
+    }
+    // "scheduled" steps were only emitted by buildScheduleRampAction as a
+    // synthetic step-0; their `at` is already represented at the ramp level
+    // via startDate. Strip the trigger and let the schedule's startDate drive.
+    return { ...rest, interval: null };
+  });
+  return changed ? { ...doc, steps } : doc;
 }
 
-/** Convert a RampScheduleInterface (Date objects) to the API shape (ISO strings). */
+// `pending-approval` is no longer a stored status. The evaluator derives
+// "awaiting approval" from `running` + current step's
+// `holdConditions.requiresApproval` + `stepApproval?.stepIndex !== currentStepIndex`.
+export function migrateRampScheduleStatus<T extends { status?: string }>(
+  doc: T,
+): T {
+  if (doc.status === "pending-approval") {
+    return { ...doc, status: "running" };
+  }
+  return doc;
+}
+
 export function rampScheduleToApiInterface(
   doc: RampScheduleInterface,
 ): ApiRampScheduleInterface {
@@ -82,23 +150,17 @@ export function rampScheduleToApiInterface(
     entityType: doc.entityType,
     entityId: doc.entityId,
     targets: doc.targets,
+    startActions: doc.startActions,
     steps: doc.steps.map((s) => ({
-      trigger: serializeTrigger(s.trigger),
+      interval: s.interval,
       actions: s.actions,
-      approvalNotes: s.approvalNotes,
+      approvalNotes: s.approvalNotes ?? undefined,
+      monitored: !!s.monitored,
+      holdConditions: s.holdConditions ?? undefined,
     })),
     endActions: doc.endActions,
     startDate: dateToIso(doc.startDate),
-    endCondition: doc.endCondition
-      ? {
-          trigger: doc.endCondition.trigger
-            ? {
-                type: "scheduled" as const,
-                at: doc.endCondition.trigger.at.toISOString(),
-              }
-            : undefined,
-        }
-      : doc.endCondition,
+    cutoffDate: dateToIso(doc.cutoffDate),
     status: doc.status,
     currentStepIndex: doc.currentStepIndex,
     startedAt: dateToIso(doc.startedAt),
@@ -107,12 +169,41 @@ export function rampScheduleToApiInterface(
     nextStepAt: dateToIso(doc.nextStepAt) ?? null,
     nextProcessAt: dateToIso(doc.nextProcessAt),
     elapsedMs: doc.elapsedMs,
+    lockdownConfig: doc.lockdownConfig,
+    monitoringConfig: doc.monitoringConfig
+      ? {
+          ...doc.monitoringConfig,
+          signalMetricIds: doc.monitoringConfig.signalMetricIds ?? [],
+        }
+      : doc.monitoringConfig,
+    experimentHealthAction: doc.experimentHealthAction,
+    currentStepEnteredAt: dateToIso(doc.currentStepEnteredAt),
+    monitoringStartDate: dateToIso(doc.monitoringStartDate),
+    lastRollbackAt: dateToIso(doc.lastRollbackAt),
+    lastRollbackReason: doc.lastRollbackReason,
+    monitoringStatus: doc.monitoringConfig
+      ? (() => {
+          const autoUpdateState = getEffectiveRampAutoUpdateState(doc);
+          const monitoringMode = getRampMonitoringMode(doc.monitoringConfig);
+          return {
+            safeRolloutId: doc.safeRolloutId ?? null,
+            monitoringMode,
+            autoUpdate: getRampAutoUpdatePreference(doc.monitoringConfig),
+            effectiveAutoUpdate: autoUpdateState.enabled,
+            blockedReason: autoUpdateState.reason,
+            nextSnapshotAt: dateToIso(doc.nextSnapshotAt),
+            currentStepMonitored:
+              doc.currentStepIndex >= 0 &&
+              !!doc.steps[doc.currentStepIndex]?.monitored,
+          };
+        })()
+      : undefined,
   };
 }
 
-// --- Create handler helpers ---
-
-type ApiRampTrigger =
+// Legacy API trigger shape, accepted on input for backward compatibility.
+// Public responses always emit the unified `interval` + `holdConditions` shape.
+type LegacyApiRampTrigger =
   | { type: "interval"; seconds: number }
   | { type: "approval" }
   | { type: "scheduled"; at: string };
@@ -142,7 +233,8 @@ function remapTemplateActions(
   ruleId: string,
   valueType: FeatureInterface["valueType"],
 ): RampStepAction[] {
-  return (actions ?? []).map((a) => {
+  return (actions ?? []).map((a): RampStepAction => {
+    if (a.targetType !== "feature-rule") return a;
     const patch = { ...a.patch, ruleId };
     if ("force" in patch && !forceMatchesValueType(patch.force, valueType)) {
       const { force: _force, ...rest } = patch;
@@ -152,16 +244,53 @@ function remapTemplateActions(
   });
 }
 
-function normalizeApiTrigger(
-  trigger: ApiRampTrigger,
-): RampScheduleInterface["steps"][number]["trigger"] {
-  if (trigger.type === "scheduled") {
-    return { type: "scheduled", at: new Date(trigger.at) };
-  }
+// Normalize a legacy API trigger input into the unified `interval` +
+// `holdConditions` shape used internally and on output.
+function normalizeLegacyApiTrigger(
+  trigger: LegacyApiRampTrigger,
+  existingHoldConditions?: StepHoldConditions,
+): { interval: number | null; holdConditions?: StepHoldConditions } {
   if (trigger.type === "interval") {
-    return { type: "interval", seconds: trigger.seconds };
+    return {
+      interval: trigger.seconds,
+      ...(existingHoldConditions
+        ? { holdConditions: existingHoldConditions }
+        : {}),
+    };
   }
-  return { type: "approval" };
+  if (trigger.type === "approval") {
+    return {
+      interval: null,
+      holdConditions: {
+        ...(existingHoldConditions ?? {}),
+        requiresApproval: true,
+      },
+    };
+  }
+  // `scheduled` trigger types are no longer accepted as step-level triggers;
+  // callers should set `startDate` at the schedule level instead.
+  return {
+    interval: null,
+    ...(existingHoldConditions
+      ? { holdConditions: existingHoldConditions }
+      : {}),
+  };
+}
+
+// Accepts both the new `{ interval, holdConditions }` shape and the legacy
+// `{ trigger: { type, ... } }` shape on input. Returns the unified shape.
+function normalizeApiStepShape(s: {
+  interval?: number | null;
+  trigger?: LegacyApiRampTrigger;
+  holdConditions?: StepHoldConditions;
+}): { interval: number | null; holdConditions?: StepHoldConditions } {
+  if (s.trigger) {
+    return normalizeLegacyApiTrigger(s.trigger, s.holdConditions);
+  }
+  return {
+    interval: s.interval ?? null,
+    ...(s.holdConditions ? { holdConditions: s.holdConditions } : {}),
+  };
 }
 
 function normalizeAction(action: PostBodyAction): RampStepAction {
@@ -183,8 +312,6 @@ function injectTarget(
     patch: { ...action.patch, ruleId },
   };
 }
-
-// --- Model ---
 
 export class RampScheduleModel extends BaseClass {
   private getProject(doc: RampScheduleInterface): string | undefined {
@@ -218,15 +345,105 @@ export class RampScheduleModel extends BaseClass {
     });
   }
 
-  // --- API interface ---
+  protected migrate(legacyDoc: unknown): RampScheduleInterface {
+    const doc = legacyDoc as RampScheduleInterface;
+    const endCondMigrated = migrateRampScheduleEndCondition(doc);
+    const statusMigrated = migrateRampScheduleStatus(endCondMigrated);
+    const triggersMigrated = migrateRampStepTriggers(statusMigrated);
+    const migrated = triggersMigrated as RampScheduleInterface;
+    const result =
+      migrated.cutoffDate && typeof migrated.cutoffDate === "string"
+        ? { ...migrated, cutoffDate: new Date(migrated.cutoffDate) }
+        : migrated;
+    if (
+      result.steps?.some(
+        (s) => s.monitored == null || s.holdConditions === null,
+      )
+    ) {
+      result.steps = result.steps.map((s) => ({
+        ...s,
+        monitored: !!s.monitored,
+        ...(s.holdConditions === null ? { holdConditions: undefined } : {}),
+      }));
+    }
+
+    const legacyGs = (result as Record<string, unknown>).guardrailSettings as
+      | { experimentHealthAction?: string }
+      | undefined;
+    if (legacyGs) {
+      if (!result.experimentHealthAction && legacyGs.experimentHealthAction) {
+        const action = legacyGs.experimentHealthAction;
+        if (action === "rollback" || action === "hold" || action === "warn") {
+          result.experimentHealthAction = action;
+        }
+      }
+      delete (result as Record<string, unknown>).guardrailSettings;
+    }
+
+    if (
+      result.monitoringConfig &&
+      (result.monitoringConfig as Record<string, unknown>).autoRollback != null
+    ) {
+      if (!result.experimentHealthAction) {
+        result.experimentHealthAction = (
+          result.monitoringConfig as Record<string, unknown>
+        ).autoRollback
+          ? ("rollback" as const)
+          : ("warn" as const);
+      }
+      delete (result.monitoringConfig as Record<string, unknown>).autoRollback;
+    }
+
+    if (
+      result.monitoringConfig &&
+      result.monitoringConfig.signalMetricIds == null
+    ) {
+      result.monitoringConfig = {
+        ...result.monitoringConfig,
+        signalMetricIds: [],
+      };
+    }
+
+    if (
+      result.steps?.some(
+        (s) => (s as Record<string, unknown>).guardrailSettings != null,
+      )
+    ) {
+      result.steps = result.steps.map((s) => {
+        const { guardrailSettings: _, ...rest } = s as typeof s & {
+          guardrailSettings?: unknown;
+        };
+        return rest;
+      });
+    }
+
+    // Migrate legacy stepApprovedAt (plain Date) → stepApproval object.
+    // stepIndex defaults to currentStepIndex since the old field had no
+    // step-scoping; approvedBy and context are unknown so we use sentinel
+    // values. The migrated record remains valid for the current step.
+    const legacy = result as Record<string, unknown>;
+    if (legacy.stepApprovedAt && !result.stepApproval) {
+      const approvedAt =
+        legacy.stepApprovedAt instanceof Date
+          ? legacy.stepApprovedAt
+          : new Date(legacy.stepApprovedAt as string);
+      result.stepApproval = {
+        stepIndex: result.currentStepIndex ?? 0,
+        approvedAt,
+        approvedBy: "unknown",
+        context: "ui",
+      };
+    }
+    delete legacy.stepApprovedAt;
+
+    return result;
+  }
 
   protected toApiInterface(
     doc: RampScheduleInterface,
   ): ApiRampScheduleInterface {
     return rampScheduleToApiInterface(doc);
   }
-
-  // --- CRUD handler overrides ---
 
   public override async handleApiList(
     req: Parameters<InstanceType<typeof BaseClass>["handleApiList"]>[0],
@@ -251,9 +468,6 @@ export class RampScheduleModel extends BaseClass {
       req.query,
     );
 
-    // TODO: clean this up and better support pagination in BaseModel list routes
-    // When crudValidatorOverrides provides a responseSchema, the route handler
-    // returns this value directly (hasResponseOverride) instead of wrapping it.
     return {
       rampSchedules: filtered.map((s) => this.toApiInterface(s)),
       ...returnFields,
@@ -267,7 +481,9 @@ export class RampScheduleModel extends BaseClass {
   public override async handleApiCreate(
     req: Parameters<InstanceType<typeof BaseClass>["handleApiCreate"]>[0],
   ) {
-    const body = req.body;
+    const body = req.body as typeof req.body & {
+      startActions?: PostBodyAction[];
+    };
 
     if (!this.context.hasPremiumFeature("ramp-schedules")) {
       this.context.throwPlanDoesNotAllowError(
@@ -302,10 +518,6 @@ export class RampScheduleModel extends BaseClass {
             `The rule must be published before attaching a ramp schedule.`,
         );
       }
-      // Post-unification, a stem may have multiple sibling rules (one per env)
-      // if it was split via the non-mergeable migration path. Require an
-      // `environment` to disambiguate in that case so we never silently attach
-      // a ramp to an arbitrary sibling.
       if (matches.length > 1 && !body.environment) {
         const siblingEnvs = Array.from(
           new Set(
@@ -353,23 +565,31 @@ export class RampScheduleModel extends BaseClass {
       if (body.steps !== undefined) {
         return body.steps.map(
           (s: {
-            trigger: ApiRampTrigger;
+            interval?: number | null;
+            trigger?: LegacyApiRampTrigger;
             actions?: PostBodyAction[];
             approvalNotes?: string | null;
-          }) => ({
-            trigger: normalizeApiTrigger(s.trigger),
-            actions: (s.actions ?? []).map((a: PostBodyAction) =>
-              hasTarget
-                ? injectTarget(a, targetId!, body.ruleId!)
-                : normalizeAction(a),
-            ),
-            approvalNotes: s.approvalNotes ?? undefined,
-          }),
+            monitored?: boolean;
+            holdConditions?: StepHoldConditions;
+          }) => {
+            const normalized = normalizeApiStepShape(s);
+            return {
+              interval: normalized.interval,
+              actions: (s.actions ?? []).map((a: PostBodyAction) =>
+                hasTarget
+                  ? injectTarget(a, targetId!, body.ruleId!)
+                  : normalizeAction(a),
+              ),
+              approvalNotes: s.approvalNotes ?? undefined,
+              monitored: !!s.monitored,
+              holdConditions: normalized.holdConditions,
+            };
+          },
         );
       }
       if (template && hasTarget) {
         return template.steps.map((s) => ({
-          trigger: s.trigger,
+          interval: s.interval,
           actions: remapTemplateActions(
             s.actions,
             targetId!,
@@ -377,6 +597,8 @@ export class RampScheduleModel extends BaseClass {
             feature!.valueType,
           ),
           approvalNotes: s.approvalNotes ?? undefined,
+          monitored: !!s.monitored,
+          holdConditions: s.holdConditions ?? undefined,
         }));
       }
       return [];
@@ -409,16 +631,25 @@ export class RampScheduleModel extends BaseClass {
       return undefined;
     })();
 
-    const rawEndTrigger = body.endCondition?.trigger;
-    const endTrigger = rawEndTrigger
-      ? {
-          type: "scheduled" as const,
-          at: new Date(
-            (rawEndTrigger as { type: string; at: string | Date }).at,
-          ),
-        }
-      : undefined;
-    const endCondition = endTrigger ? { trigger: endTrigger } : undefined;
+    const resolvedStartActions: RampStepAction[] | undefined = (() => {
+      if (body.startActions !== undefined) {
+        return body.startActions.map((a: PostBodyAction) =>
+          hasTarget
+            ? injectTarget(a, targetId!, body.ruleId!)
+            : normalizeAction(a),
+        );
+      }
+      if (hasTarget) {
+        const actions = getStartActionsFromRules({
+          rules: feature!.rules ?? [],
+          targetId: targetId!,
+          ruleId: body.ruleId!,
+          environment: body.environment,
+        });
+        return actions.length > 0 ? actions : undefined;
+      }
+      return undefined;
+    })();
 
     const schedule = await this.create({
       name: body.name,
@@ -431,23 +662,26 @@ export class RampScheduleModel extends BaseClass {
               entityType: "feature",
               entityId: body.featureId!,
               ruleId: body.ruleId,
-              // `environment` is deliberately omitted on new targets. Post-v2
-              // `rule.id` is uniquely sufficient within a feature's unified
-              // rule list; env is a deprecated pre-v2 disambiguator. The
-              // resolver and DB-side lookup still honor stored `environment`
-              // for legacy targets. See `rampTarget` in shared/validators.
               status: "active",
             },
           ]
         : [],
+      startActions: resolvedStartActions,
       steps: resolvedSteps,
       endActions: resolvedEndActions,
       startDate,
-      endCondition,
+      cutoffDate: body.cutoffDate ? new Date(body.cutoffDate as string) : null,
       status: hasTarget ? "ready" : "pending",
       currentStepIndex: -1,
       nextStepAt: null,
       nextProcessAt: startDate ?? null,
+      ...(body.monitoringConfig
+        ? { monitoringConfig: body.monitoringConfig }
+        : {}),
+      ...(body.lockdownConfig ? { lockdownConfig: body.lockdownConfig } : {}),
+      ...(body.experimentHealthAction
+        ? { experimentHealthAction: body.experimentHealthAction }
+        : {}),
     } as Omit<
       RampScheduleInterface,
       "id" | "organization" | "dateCreated" | "dateUpdated"
@@ -487,12 +721,14 @@ export class RampScheduleModel extends BaseClass {
     }
 
     const updates: Record<string, unknown> = {};
-    const body = req.body;
+    const body = req.body as typeof req.body & {
+      startActions?: PostBodyAction[];
+    };
 
     const resolveTargetId = (action: {
       targetType?: "feature-rule";
       targetId?: string;
-      patch: unknown;
+      patch?: unknown;
     }): RampStepAction => {
       const tid = action.targetId;
       if (tid && tid !== "t1") {
@@ -518,20 +754,36 @@ export class RampScheduleModel extends BaseClass {
     };
 
     if (body.name !== undefined) updates.name = body.name;
+    if (body.startActions !== undefined) {
+      updates.startActions = body.startActions.map(resolveTargetId);
+    }
     if (body.steps !== undefined) {
       updates.steps = body.steps.map(
         (step: {
-          trigger: unknown;
+          interval?: number | null;
+          trigger?: LegacyApiRampTrigger;
           actions?: {
             targetType?: "feature-rule";
             targetId?: string;
-            patch: unknown;
+            patch?: unknown;
           }[];
           approvalNotes?: string | null;
-        }) => ({
-          ...step,
-          actions: (step.actions ?? []).map(resolveTargetId),
-        }),
+          monitored?: boolean | null;
+          holdConditions?: StepHoldConditions | null;
+        }) => {
+          const normalized = normalizeApiStepShape({
+            interval: step.interval,
+            trigger: step.trigger,
+            holdConditions: step.holdConditions ?? undefined,
+          });
+          return {
+            interval: normalized.interval,
+            actions: (step.actions ?? []).map(resolveTargetId),
+            approvalNotes: step.approvalNotes ?? undefined,
+            monitored: !!step.monitored,
+            holdConditions: normalized.holdConditions,
+          };
+        },
       );
     }
     if (body.endActions !== undefined) {
@@ -540,31 +792,64 @@ export class RampScheduleModel extends BaseClass {
     if ("startDate" in body) {
       updates.startDate = body.startDate ? new Date(body.startDate) : null;
     }
-    if (body.endCondition !== undefined) {
-      const ec = body.endCondition;
-      if (!ec) {
-        updates.endCondition = null;
-      } else {
-        const rawTrigger = ec.trigger;
-        const trigger = rawTrigger
-          ? { type: "scheduled" as const, at: new Date(rawTrigger.at) }
-          : undefined;
-        updates.endCondition = { trigger };
-      }
+    if ("cutoffDate" in body) {
+      updates.cutoffDate = body.cutoffDate
+        ? new Date(body.cutoffDate as string)
+        : null;
+    }
+    if (body.lockdownConfig !== undefined) {
+      updates.lockdownConfig = body.lockdownConfig;
+    }
+    if (body.monitoringConfig !== undefined) {
+      const monitoringConfig = body.monitoringConfig;
+      updates.monitoringConfig =
+        monitoringConfig && monitoringConfig.monitoringMode
+          ? {
+              ...monitoringConfig,
+              autoUpdate: monitoringConfig.monitoringMode === "auto",
+            }
+          : monitoringConfig;
+      await assertCanUpdateLinkedSafeRolloutMonitoringConfig(
+        this.context,
+        schedule,
+        updates.monitoringConfig as RampScheduleInterface["monitoringConfig"],
+      );
+    }
+    if (body.experimentHealthAction !== undefined) {
+      updates.experimentHealthAction = body.experimentHealthAction;
     }
 
     updates.nextProcessAt = computeNextProcessAt({
       status: schedule.status,
       nextStepAt: schedule.nextStepAt,
-      endCondition: ("endCondition" in updates
-        ? updates.endCondition
-        : schedule.endCondition) as RampScheduleInterface["endCondition"],
+      cutoffDate: ("cutoffDate" in updates
+        ? updates.cutoffDate
+        : schedule.cutoffDate) as RampScheduleInterface["cutoffDate"],
       startDate: ("startDate" in updates
         ? updates.startDate
         : schedule.startDate) as RampScheduleInterface["startDate"],
     });
 
+    const editedFields = Object.keys(updates).filter(
+      (k) => k !== "nextProcessAt" && k !== "eventHistory",
+    );
+    if (editedFields.length > 0) {
+      updates.eventHistory = appendRampEvent(schedule, "config-edited", {
+        stepIndex: schedule.currentStepIndex,
+        status: schedule.status,
+        reason: `Edited: ${editedFields.join(", ")}`,
+      });
+    }
+
     const updated = await this.updateById(schedule.id, updates);
+
+    if (
+      (body.monitoringConfig?.autoUpdate !== undefined ||
+        body.monitoringConfig?.monitoringMode !== undefined) &&
+      schedule.safeRolloutId
+    ) {
+      await syncLinkedSafeRolloutForRampState(this.context, updated);
+    }
 
     return this.toApiInterface(updated);
   }
@@ -577,7 +862,7 @@ export class RampScheduleModel extends BaseClass {
       throw new Error("Ramp schedule not found");
     }
 
-    if (["running", "pending-approval"].includes(schedule.status)) {
+    if (schedule.status === "running") {
       throw new Error(
         `Cannot delete a ramp schedule in status "${schedule.status}". Pause or complete the schedule first.`,
       );
@@ -611,33 +896,22 @@ export class RampScheduleModel extends BaseClass {
     return this._find({ entityType: "feature", entityId: featureId });
   }
 
-  // Active (non-terminal) schedules controlling the given rule. Environment
-  // is optional: when omitted, any env matches; when provided, targets scoped
-  // to that env OR to a wildcard (null/empty env) both match, since a wildcard
-  // target applies to every environment.
-  //
-  // Stem-based matching: the caller may pass either the public rule id
-  // (`fr_abc`) or a migration-suffixed id (`fr_abc__production`). Both forms
-  // resolve to the same underlying rule via `stemRuleId`. On the DB side we
-  // use an anchored regex that matches any stored ruleId sharing that stem
-  // (bare stem OR stem followed by the env-suffix delimiter), then
-  // re-validate in memory as defense in depth. This parallels the
-  // symmetric stem matching done on the feature side by `resolveRampTarget`
-  // so a ramp authored pre-migration continues to resolve post-migration,
-  // and vice versa.
+  public async getAllByFeatureIds(
+    featureIds: string[],
+  ): Promise<RampScheduleInterface[]> {
+    if (featureIds.length === 0) return [];
+    return this._find({
+      entityType: "feature",
+      entityId: { $in: featureIds },
+    });
+  }
+
   public async findByTargetRule(
     ruleId: string,
     environment?: string | null,
   ): Promise<RampScheduleInterface[]> {
     const stem = stemRuleId(ruleId);
-    // Broad stem prefix match at the DB layer — cheap and correct, as ramp
-    // schedules are scoped per-feature in practice. All env-precision nuance
-    // (bare-vs-suffixed id, wildcard-env semantics, suffix-derived env) is
-    // applied uniformly in-memory via `rampTargetsEquivalent`.
-    //
-    // Rule ids are alphanumeric + `_` by construction, but escape regex
-    // metachars defensively so a pathological legacy id can't break the
-    // query or leak into the regex engine.
+    // Match both bare and migration-suffixed rule IDs, then re-check env scope in memory.
     const stemRegex = new RegExp(
       `^${escapeRegExp(stem)}(?:${RULE_ID_ENV_SUFFIX_DELIMITER}|$)`,
     );
@@ -653,6 +927,9 @@ export class RampScheduleModel extends BaseClass {
   }
 
   public async getActiveSchedules(): Promise<RampScheduleInterface[]> {
+    // Include the legacy `pending-approval` value so the agenda can still pick
+    // up docs that haven't been written back through the JIT status migration
+    // yet. Migration normalizes the in-memory value to `running` on read.
     return this._find({
       status: { $in: ["running", "pending", "pending-approval"] },
     });
@@ -673,36 +950,55 @@ export class RampScheduleModel extends BaseClass {
       },
     });
   }
-}
 
-/**
- * Cross-org query for the poller: returns minimal docs for every schedule
- * that is due for processing or pending crash-recovery.
- * Bypasses org-scoped BaseModel intentionally — the caller must load the
- * full document via a proper context after queuing the work.
- */
-export async function findSchedulesDueForProcessing(
-  now: Date,
-): Promise<{ id: string; organization: string }[]> {
-  const docs = await getCollection(COLLECTION_NAME)
-    .find(
+  public async getPayloadRampMonitoredRuleMap(): Promise<
+    Map<string, RampMonitoredRuleInfo>
+  > {
+    // SDK payloads need monitored rollout rules rendered as experiments.
+    // Include the legacy `pending-approval` value during the migration window
+    // so we don't drop monitored rules from docs that have not yet been
+    // written back through the JIT status migration.
+    const schedules = await this._find({
+      status: { $in: ["running", "pending-approval"] },
+    });
+    const map = new Map<string, RampMonitoredRuleInfo>();
+    for (const schedule of schedules) {
+      const stepIdx = schedule.currentStepIndex;
+      if (stepIdx < 0 || stepIdx >= schedule.steps.length) continue;
+      const step = schedule.steps[stepIdx];
+      if (!step?.monitored) continue;
+
+      for (const target of schedule.targets) {
+        if (!target.ruleId || target.status !== "active") continue;
+        map.set(target.ruleId, {
+          featureId: target.entityId,
+          rampScheduleId: schedule.id,
+          safeRolloutId: schedule.safeRolloutId ?? undefined,
+        });
+      }
+    }
+    return map;
+  }
+
+  public async agendaFindDueScheduleIds(now: Date): Promise<string[]> {
+    const docs = await this._find(
       {
         $or: [
-          // Primary path: any schedule with a due process time
           { nextProcessAt: { $ne: null, $lte: now } },
-          // Crash recovery: pending schedules whose activation hook may have missed
           {
             status: "pending",
             "targets.activatingRevisionVersion": { $exists: true, $ne: null },
           },
         ],
       },
-      { projection: { _id: 1, id: 1, organization: 1 } },
-    )
-    .toArray();
-
-  return docs.map((d) => ({
-    id: (d.id as string | undefined) || String(d._id),
-    organization: d.organization as string,
-  }));
+      { bypassReadPermissionChecks: true, projection: { id: 1 } },
+    );
+    return docs.map((d) => d.id);
+  }
 }
+
+export type RampMonitoredRuleInfo = {
+  featureId: string;
+  rampScheduleId: string;
+  safeRolloutId?: string;
+};
