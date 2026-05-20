@@ -1611,12 +1611,8 @@ main.main {
   }
 
   .intro-side {
-    background-color: colors.$purple;
-    background: radial-gradient(
-      at 50% 100%,
-      rgba(109, 18, 228, 0.75),
-      rgb(15, 1, 94)
-    );
+    background: url("/images/login-background.png") lightgray 50% / cover
+      no-repeat;
     color: #fff;
     padding-bottom: 30px;
     vertical-align: middle;
@@ -1640,6 +1636,14 @@ main.main {
     bottom: 10px;
     left: 0;
     right: 0;
+    text-align: center;
+  }
+  .form-side .logo.logo-right {
+    position: absolute;
+    top: 24px;
+    left: 0;
+    right: 0;
+    bottom: auto;
     text-align: center;
   }
   .form-side {
